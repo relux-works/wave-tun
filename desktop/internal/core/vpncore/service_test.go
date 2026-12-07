@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,8 @@ func TestRenderPlist(t *testing.T) {
 	for _, want := range []string{
 		"<string>works.relux.test-vpn-core</string>",
 		"<string>/tmp/vpn-core</string>",
+		"<key>StandardOutPath</key>\n  <string>/var/log/works.relux.vpn-core.log</string>",
+		"<key>StandardErrorPath</key>\n  <string>/var/log/works.relux.vpn-core.log</string>",
 		"<string>_daemon</string>",
 		"<string>/var/run/works.relux.test-vpn-core.sock</string>",
 		"<string>501</string>",
@@ -36,6 +39,25 @@ func TestRenderPlist(t *testing.T) {
 		if !strings.Contains(plist, want) {
 			t.Fatalf("plist missing %q", want)
 		}
+	}
+}
+
+func TestSingBoxChildEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		base, want []string
+	}{
+		{"unset", []string{"A=B"}, []string{"A=B", "GOMAXPROCS=2"}},
+		{"empty", []string{"GOMAXPROCS=", "A=B"}, []string{"GOMAXPROCS=2", "A=B"}},
+		{"whitespace", []string{"GOMAXPROCS= \t", "A=B"}, []string{"GOMAXPROCS=2", "A=B"}},
+		{"override", []string{"A=B", "GOMAXPROCS=4"}, []string{"A=B", "GOMAXPROCS=4"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := slices.Clone(tc.base)
+			if got := singBoxChildEnv(tc.base); !slices.Equal(got, tc.want) || !slices.Equal(tc.base, original) {
+				t.Fatalf("child environment = %v, parent = %v", got, tc.base)
+			}
+		})
 	}
 }
 

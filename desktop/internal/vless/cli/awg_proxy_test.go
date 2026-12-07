@@ -89,8 +89,11 @@ func TestAWGProxyFlagsAndDelegation(t *testing.T) {
 	if err := os.WriteFile(bad, []byte(`{"private_key":"synthetic-secret","unexpected":"synthetic-secret"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	old := runAWGProxyFunc
-	t.Cleanup(func() { runAWGProxyFunc = old })
+	oldRun, oldLookup, oldSet := runAWGProxyFunc, awgProxyLookupEnv, awgProxySetGOMAXPROCS
+	t.Cleanup(func() {
+		runAWGProxyFunc, awgProxyLookupEnv, awgProxySetGOMAXPROCS = oldRun, oldLookup, oldSet
+	})
+	awgProxyLookupEnv = func(string) (string, bool) { return "", false }
 	for _, tc := range []struct {
 		name        string
 		args        []string
@@ -109,8 +112,16 @@ func TestAWGProxyFlagsAndDelegation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
+			pinned := false
+			awgProxySetGOMAXPROCS = func(procs int) int {
+				pinned = procs == 2
+				return 0
+			}
 			runAWGProxyFunc = func(ctx context.Context, actual awg.RuntimeConfig, logs io.Writer) error {
 				calls++
+				if !pinned {
+					t.Fatal("GOMAXPROCS was not pinned before proxy startup")
+				}
 				if ctx.Err() != nil || ctx.Done() == nil || !reflect.DeepEqual(actual, cfg) || logs == nil {
 					t.Fatal("sidecar delegation lost context, config or log writer")
 				}
@@ -122,6 +133,36 @@ func TestAWGProxyFlagsAndDelegation(t *testing.T) {
 			runAmneziaCLI(t, tc.want, []string{"synthetic-secret", cfg.PrivateKey, cfg.PresharedKey, cfg.HeaderProtectionKey}, append([]string{"_awg-proxy"}, tc.args...)...)
 			if calls != tc.calls {
 				t.Fatalf("proxy calls = %d, want %d", calls, tc.calls)
+			}
+		})
+	}
+}
+
+func TestApplyAWGProxyGOMAXPROCS(t *testing.T) {
+	oldLookup, oldSet := awgProxyLookupEnv, awgProxySetGOMAXPROCS
+	t.Cleanup(func() { awgProxyLookupEnv, awgProxySetGOMAXPROCS = oldLookup, oldSet })
+	for _, tc := range []struct {
+		name, value string
+		set         bool
+		want        []int
+	}{
+		{name: "unset", want: []int{2}},
+		{name: "empty", set: true, want: []int{2}},
+		{name: "whitespace", value: " \t", set: true, want: []int{2}},
+		{name: "explicit", value: "4", set: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			awgProxyLookupEnv = func(key string) (string, bool) {
+				if key != "GOMAXPROCS" {
+					t.Fatalf("unexpected environment lookup %q", key)
+				}
+				return tc.value, tc.set
+			}
+			var calls []int
+			awgProxySetGOMAXPROCS = func(procs int) int { calls = append(calls, procs); return 0 }
+			applyAWGProxyGOMAXPROCS()
+			if !reflect.DeepEqual(calls, tc.want) {
+				t.Fatalf("GOMAXPROCS calls = %v, want %v", calls, tc.want)
 			}
 		})
 	}

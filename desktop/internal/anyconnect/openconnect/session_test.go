@@ -332,30 +332,18 @@ func TestOrphanedResolverArtifactsPresentDetectsManagedResolversByMarker(t *test
 
 func TestCleanupOrphanedResolverStateUsesTypedHelperAction(t *testing.T) {
 	// This proves a reachable vpn-core handles resolver cleanup without invoking the legacy shell/sudo lane.
-	cacheDir := t.TempDir()
-	if err := os.MkdirAll(SessionsDir(cacheDir), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	metadata := CurrentSession{
-		ID: "fixture", MetadataPath: filepath.Join(SessionsDir(cacheDir), metadataFilePrefix+"fixture.json"),
-		Server: "vpn.example.test/outside", Mode: ConnectModeSplitInclude,
-		VPNDomains: []string{"example.test"}, VPNNameservers: []string{"192.0.2.53"},
-	}
-	if err := SaveMetadata(metadata); err != nil {
-		t.Fatal(err)
-	}
-	resolverDir := t.TempDir()
-	resolverPath := filepath.Join(resolverDir, "example.test")
+	cacheDir, resolverDir := resolverHistoryForTest(t, "corp.example.invalid")
+	resolverPath := filepath.Join(resolverDir, "corp.example.invalid")
 	if err := os.WriteFile(resolverPath, []byte("# Added by openconnect-tun DNS shim\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	previousResolver := resolverDirOpenConnect
+	previousState := detectStateOpenConnect
 	previousAvailable := vpnCoreAvailableOpenConnect
 	previousCleanup := vpnCoreCleanupResolversOpenConnect
 	previousPathStat := pathStat
 	previousExec := execCommandOpenConnect
-	resolverDirOpenConnect = resolverDir
+	detectStateOpenConnect = func() (State, string, error) { return StateDisconnected, "", nil }
 	vpnCoreAvailableOpenConnect = func(vpncore.ServiceConfig) bool { return true }
 	called := false
 	vpnCoreCleanupResolversOpenConnect = func(vpncore.ServiceConfig) error {
@@ -365,7 +353,7 @@ func TestCleanupOrphanedResolverStateUsesTypedHelperAction(t *testing.T) {
 	pathStat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
 	execCommandOpenConnect = func(string, ...string) *exec.Cmd { t.Fatal("legacy command lane was invoked"); return nil }
 	t.Cleanup(func() {
-		resolverDirOpenConnect = previousResolver
+		detectStateOpenConnect = previousState
 		vpnCoreAvailableOpenConnect = previousAvailable
 		vpnCoreCleanupResolversOpenConnect = previousCleanup
 		pathStat = previousPathStat

@@ -219,18 +219,8 @@ func TestOrphanCleanupCiscoStateControls(t *testing.T) {
 		{"no_artifacts", StateUnknown, errors.New("vpn state timed out after 5s"), "", false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cacheDir, resolverDir := t.TempDir(), t.TempDir()
-			if err := os.MkdirAll(SessionsDir(cacheDir), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := SaveMetadata(CurrentSession{
-				ID: "fixture", MetadataPath: filepath.Join(SessionsDir(cacheDir), metadataFilePrefix+"fixture.json"),
-				Server: "vpn.example.test/outside", Mode: ConnectModeSplitInclude,
-				VPNDomains: []string{"example.test"}, VPNNameservers: []string{"192.0.2.53"},
-			}); err != nil {
-				t.Fatal(err)
-			}
-			resolverPath := filepath.Join(resolverDir, "example.test")
+			cacheDir, resolverDir := resolverHistoryForTest(t, "corp.example.invalid")
+			resolverPath := filepath.Join(resolverDir, "corp.example.invalid")
 			if tc.marker != "" {
 				if err := os.WriteFile(resolverPath, []byte(tc.marker+"\nnameserver 192.0.2.53\n"), 0o600); err != nil {
 					t.Fatal(err)
@@ -242,11 +232,11 @@ func TestOrphanCleanupCiscoStateControls(t *testing.T) {
 				t.Fatal(err)
 			}
 			previousState, previousInfo := detectStateOpenConnect, getConnectionInfoOpenConnect
-			previousResolver, previousAvailable := resolverDirOpenConnect, vpnCoreAvailableOpenConnect
+			previousAvailable := vpnCoreAvailableOpenConnect
 			previousCleanup, previousExec := vpnCoreCleanupResolversOpenConnect, execCommandOpenConnect
 			t.Cleanup(func() {
 				detectStateOpenConnect, getConnectionInfoOpenConnect = previousState, previousInfo
-				resolverDirOpenConnect, vpnCoreAvailableOpenConnect = previousResolver, previousAvailable
+				vpnCoreAvailableOpenConnect = previousAvailable
 				vpnCoreCleanupResolversOpenConnect, execCommandOpenConnect = previousCleanup, previousExec
 			})
 			stateCalls, cleanupCalls := 0, 0
@@ -258,7 +248,6 @@ func TestOrphanCleanupCiscoStateControls(t *testing.T) {
 				t.Fatal("orphan cleanup must not probe Cisco stats")
 				return nil, "", nil
 			}
-			resolverDirOpenConnect = resolverDir
 			vpnCoreAvailableOpenConnect = func(vpncore.ServiceConfig) bool { return true }
 			vpnCoreCleanupResolversOpenConnect = func(vpncore.ServiceConfig) error {
 				cleanupCalls++

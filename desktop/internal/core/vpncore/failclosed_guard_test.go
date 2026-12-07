@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // errTestReachedRealPFCTL marks a test that reached the production pfctl runner. Package init below
@@ -85,6 +86,29 @@ func TestDaemonFixturesCannotReachRealPF(t *testing.T) {
 	t.Cleanup(func() { os.Remove(d.failClosed.statePath) })
 	if err := d.failClosed.ReapplyAtStart(); !errors.Is(err, errTestReachedRealPFCTL) {
 		t.Fatalf("re-apply with an enabled state = %v, want the guard error", err)
+	}
+}
+
+func TestFailClosedTriggerCheckCoalescesBeforeWatchStarts(t *testing.T) {
+	// Transitions can arrive before a manager or a watcher is available.
+	(*failClosedManager)(nil).TriggerCheck()
+	(&failClosedManager{}).TriggerCheck()
+
+	m := newFailClosedManager()
+	done := make(chan struct{})
+	go func() {
+		for range 100 {
+			m.TriggerCheck()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("trigger burst blocked without a watcher")
+	}
+	if got := len(m.triggerCh); got != 1 {
+		t.Fatalf("pending checks = %d, want 1", got)
 	}
 }
 

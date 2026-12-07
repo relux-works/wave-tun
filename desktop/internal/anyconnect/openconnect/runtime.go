@@ -273,6 +273,11 @@ func Connect(options ConnectOptions) (ConnectResult, error) {
 	} else if !os.IsNotExist(err) {
 		return ConnectResult{}, err
 	}
+	if !options.DryRun {
+		if _, err := cleanupOrphanedResolverStateOpenConnect(cacheDir); err != nil {
+			return ConnectResult{}, fmt.Errorf("pre-connect orphan cleanup: %w", err)
+		}
+	}
 
 	server, resolvedFrom, err := resolveConnectServer(options)
 	if err != nil {

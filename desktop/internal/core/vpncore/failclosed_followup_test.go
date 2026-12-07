@@ -150,3 +150,40 @@ func TestFailClosedClearLogsPreviousCounts(t *testing.T) {
 		t.Fatalf("clear logs = %q, want %q", got, want)
 	}
 }
+
+func TestFailClosedTriggerWakesWatchBetweenTicks(t *testing.T) {
+	pf := &fightingPF{}
+	m := newFailClosedManager()
+	m.statePath = filepath.Join(resolvedTempDir(t), "fc.json")
+	m.pfctl = pf.run
+	m.interfaces = nil
+	if err := m.Apply(goodReq); err != nil {
+		t.Fatal(err)
+	}
+
+	ticks := make(chan time.Time, 1)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	repairs := make(chan struct{}, 2)
+	go func() {
+		defer close(done)
+		m.watchTicks(failClosedWatchIntervalVPNCore, ticks, stop, func(string, ...any) { repairs <- struct{}{} })
+	}()
+	t.Cleanup(func() { close(stop); <-done })
+
+	m.TriggerCheck()
+	select {
+	case <-repairs:
+	case <-time.After(2 * time.Second):
+		t.Fatal("trigger did not wake the watchdog before the first tick")
+	}
+	ticks <- time.Time{}
+	select {
+	case <-repairs:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchdog missed the periodic tick after the trigger")
+	}
+	if pf.infoChecks != 2 || !strings.Contains(pf.rules, "block drop out quick") || pf.table == "" {
+		t.Fatalf("checks = %d, rules = %q, table = %q", pf.infoChecks, pf.rules, pf.table)
+	}
+}

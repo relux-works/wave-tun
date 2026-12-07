@@ -163,6 +163,9 @@ func TestRenderAnchorGoldenAndRefusals(t *testing.T) {
 	if strings.Contains(got, "utun") {
 		t.Fatal("anchor names a utun interface")
 	}
+	if strings.Contains(got, "block return") {
+		t.Fatal("anchor emits block return")
+	}
 	for _, bad := range [][]string{nil, {"utun233"}, {"en0", "utun4"}, {"lo0"}, {"en0; pass all"}} {
 		if _, err := RenderAnchor(bad); err == nil {
 			t.Errorf("RenderAnchor(%q) accepted", bad)

@@ -430,21 +430,33 @@ func TestPreStopCommandCompletionResults(t *testing.T) {
 
 func resolverHistoryForTest(t *testing.T, domains ...string) (string, string) {
 	t.Helper()
-	cache, dir := t.TempDir(), t.TempDir()
+	cache, dir := t.TempDir(), isolateOrphanCleanupForTest(t)
 	if err := os.MkdirAll(SessionsDir(cache), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := SaveMetadata(CurrentSession{
 		ID: "fixture", MetadataPath: filepath.Join(SessionsDir(cache), metadataFilePrefix+"fixture.json"),
-		Server: "vpn.example.test/outside", Mode: ConnectModeSplitInclude,
-		VPNDomains: domains, VPNNameservers: []string{"192.0.2.53"},
+		Server: "corp.example.invalid/outside", Mode: ConnectModeSplitInclude,
+		VPNDomains: domains, VPNNameservers: []string{"198.51.100.10"},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	previous := resolverDirOpenConnect
-	resolverDirOpenConnect = dir
-	t.Cleanup(func() { resolverDirOpenConnect = previous })
 	return cache, dir
+}
+
+func isolateOrphanCleanupForTest(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	previousResolver, previousPAC := resolverDirOpenConnect, pacBackupPath
+	previousList := listOpenConnectProcessesOpenConnect
+	resolverDirOpenConnect = dir
+	pacBackupPath = filepath.Join(dir, "pac-proxy-backup.tsv")
+	listOpenConnectProcessesOpenConnect = func() ([]openConnectProcess, error) { return nil, nil }
+	t.Cleanup(func() {
+		resolverDirOpenConnect, pacBackupPath = previousResolver, previousPAC
+		listOpenConnectProcessesOpenConnect = previousList
+	})
+	return dir
 }
 
 func TestOrphanedResolverPresenceRequiresMarkedRegularFile(t *testing.T) {
@@ -585,13 +597,11 @@ func TestPreStopSnapshotDiagnosticCommandDeadlines(t *testing.T) {
 
 func TestOrphanedResolverCleanupScriptSkipsSymlinks(t *testing.T) {
 	// Proves generated shell cleanup checks symlinks before reading, removes both marker families, and preserves foreign files, links and their targets in a temp dir.
-	dir := filepath.Join(t.TempDir(), "resolver's dir")
+	dir := filepath.Join(isolateOrphanCleanupForTest(t), "resolver's dir")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	previous := resolverDirOpenConnect
 	resolverDirOpenConnect = dir
-	t.Cleanup(func() { resolverDirOpenConnect = previous })
 	contents := map[string]string{
 		"dns":     "# Added by openconnect-tun DNS shim (fixture)\nnameserver 192.0.2.53\n",
 		"bypass":  "# Added by openconnect-tun public bypass\n",
@@ -638,5 +648,133 @@ func TestOrphanedResolverCleanupScriptSkipsSymlinks(t *testing.T) {
 	}
 	if info, err := os.Stat(filepath.Join(dir, "directory")); err != nil || !info.IsDir() {
 		t.Fatalf("directory removed: %v", err)
+	}
+}
+
+func TestCleanupOrphanedPACBackupWithHelper(t *testing.T) {
+	for _, tc := range []struct {
+		name                                  string
+		blocked, helper, wantCalled, keepFile bool
+	}{
+		{name: "visible", helper: true, wantCalled: true},
+		{name: "permission denied with helper", blocked: true, helper: true, wantCalled: true},
+		{name: "permission denied without helper", blocked: true},
+		{name: "missing removal", helper: true, wantCalled: true, keepFile: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(isolateOrphanCleanupForTest(t), "root")
+			pacBackupPath = filepath.Join(dir, "pac-proxy-backup.tsv")
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(pacBackupPath, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.blocked {
+				if os.Geteuid() == 0 {
+					t.Skip("directory search permission is required for this fixture")
+				}
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+				if err := os.Chmod(dir, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(pacBackupPath); !errors.Is(err, syscall.EACCES) {
+					t.Fatalf("Lstat error = %v, want EACCES", err)
+				}
+			}
+
+			previousState, previousAvailable := detectStateOpenConnect, vpnCoreAvailableOpenConnect
+			previousCleanup, previousExec := vpnCoreCleanupResolversOpenConnect, execCommandOpenConnect
+			t.Cleanup(func() {
+				detectStateOpenConnect, vpnCoreAvailableOpenConnect = previousState, previousAvailable
+				vpnCoreCleanupResolversOpenConnect, execCommandOpenConnect = previousCleanup, previousExec
+			})
+			detectStateOpenConnect = func() (State, string, error) { return StateDisconnected, "", nil }
+			vpnCoreAvailableOpenConnect = func(vpncore.ServiceConfig) bool { return tc.helper }
+			calls := 0
+			vpnCoreCleanupResolversOpenConnect = func(vpncore.ServiceConfig) error {
+				calls++
+				if tc.keepFile {
+					return nil
+				}
+				if tc.blocked {
+					if err := os.Chmod(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return os.Remove(pacBackupPath)
+			}
+			execCommandOpenConnect = func(name string, args ...string) *exec.Cmd {
+				t.Fatalf("unexpected shell/sudo fallback when helper is available: %s %q", name, args)
+				return nil
+			}
+			wantCleaned := tc.wantCalled && !tc.blocked
+			cleaned, err := cleanupOrphanedResolverState(t.TempDir())
+			wantCalls := 0
+			if tc.wantCalled {
+				wantCalls = 1
+			}
+			if cleaned != wantCleaned || calls != wantCalls || (err != nil) != tc.keepFile {
+				t.Fatalf("cleaned=%t helper calls=%d err=%v", cleaned, calls, err)
+			}
+			if tc.keepFile && !strings.Contains(err.Error(), "verify removal") {
+				t.Fatalf("unexpected cleanup error: %v", err)
+			}
+		})
+	}
+}
+
+func TestOrphanedResolverCleanupScriptRestoresPAC(t *testing.T) {
+	for _, tc := range []string{"restored", "retry", "symlink"} {
+		t.Run(tc, func(t *testing.T) {
+			dir := isolateOrphanCleanupForTest(t)
+			resolverDirOpenConnect = filepath.Join(dir, "missing resolver directory")
+			fake := newFakeProxyHost(t)
+			previousNetworksetup := orphanCleanupNetworksetupOpenConnect
+			orphanCleanupNetworksetupOpenConnect = fake.networksetup
+			t.Cleanup(func() { orphanCleanupNetworksetupOpenConnect = previousNetworksetup })
+			const oldURL = "https://corp.example.invalid/previous.pac"
+			const currentURL = "https://corp-pac.example.invalid/current.pac"
+			fake.seed("Wi-Fi", currentURL, "Yes")
+			fake.seed("USB 10/100/1000 LAN", currentURL, "No")
+			backup := pacBackupPath
+			if tc == "symlink" {
+				backup = filepath.Join(dir, "target.tsv")
+				if err := os.Symlink(backup, pacBackupPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(backup, []byte("Wi-Fi\tNo\t"+oldURL+"\nUSB 10/100/1000 LAN\tYes\t"+oldURL+"\nRemoved Service\tYes\t"+oldURL+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			fake.flag("fail-set-"+fake.key("Wi-Fi"), tc == "retry")
+			cmd := exec.Command("/bin/sh", "-c", orphanedResolverCleanupScript())
+			cmd.Env = fake.env()
+			if out, err := cmd.CombinedOutput(); (err != nil) != (tc == "retry") {
+				t.Fatalf("cleanup script error=%v output=%s", err, out)
+			}
+			if tc == "symlink" {
+				info, err := os.Lstat(pacBackupPath)
+				if err != nil || info.Mode()&os.ModeSymlink == 0 || fake.state("Wi-Fi") != currentURL+"|Yes" {
+					t.Fatalf("symlink backup changed proxy state or was removed: %v", err)
+				}
+				return
+			}
+			if got := fake.state("USB 10/100/1000 LAN"); got != oldURL+"|Yes" {
+				t.Fatalf("enabled PAC state = %q", got)
+			}
+			if tc == "retry" {
+				if got, err := os.ReadFile(backup); err != nil || string(got) != "Wi-Fi\tNo\t"+oldURL+"\n" {
+					t.Fatalf("retained backup = %q, err=%v", got, err)
+				}
+				return
+			}
+			if got := fake.state("Wi-Fi"); got != oldURL+"|No" {
+				t.Fatalf("disabled PAC state = %q", got)
+			}
+			if _, err := os.Lstat(backup); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("PAC backup still present: %v", err)
+			}
+		})
 	}
 }

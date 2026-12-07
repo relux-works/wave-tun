@@ -499,6 +499,6 @@ func RenderAnchor(physical []string) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s: refuse listed services outside the tunnel (managed by vpn-core)\n", AnchorName)
 	fmt.Fprintf(&b, "table <%s> persist\n", TableName)
-	fmt.Fprintf(&b, "block return out quick on { %s } to <%s>\n", strings.Join(ifs, " "), TableName)
+	fmt.Fprintf(&b, "block drop out quick on { %s } to <%s>\n", strings.Join(ifs, " "), TableName)
 	return b.String(), nil
 }

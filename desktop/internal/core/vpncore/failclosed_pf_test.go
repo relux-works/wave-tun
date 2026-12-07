@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -84,7 +85,7 @@ func TestFailClosedApplyTouchesOnlyOwnAnchor(t *testing.T) {
 			t.Fatalf("forbidden pfctl call %q", c)
 		}
 	}
-	if strings.Contains(f.stdin[1], "utun") || !strings.Contains(f.stdin[1], "on { en0 }") {
+	if strings.Contains(f.stdin[1], "utun") || !strings.Contains(f.stdin[1], "block drop out quick on { en0 }") {
 		t.Fatalf("anchor text = %q", f.stdin[1])
 	}
 	if f.stdin[2] != "104.18.32.47/32\n160.79.104.0/23\n" {
@@ -186,12 +187,16 @@ func TestFailClosedReapplyAtStart(t *testing.T) {
 	m := newTestManager(t, f)
 	_ = m.Apply(goodReq)
 	f.calls = nil
+	f.stdin = nil
 	m2 := &failClosedManager{statePath: m.statePath, pfctl: f.run, now: m.now}
 	if err := m2.ReapplyAtStart(); err != nil {
 		t.Fatal(err)
 	}
 	if f.calls[0] != "-X 11" || f.calls[1] != "-E" || len(f.held) != 1 {
 		t.Fatalf("calls=%q held=%v", f.calls, f.held)
+	}
+	if len(f.stdin) != 4 || !strings.Contains(f.stdin[2], "block drop out quick on { en0 }") {
+		t.Fatalf("boot re-apply stdin = %q", f.stdin)
 	}
 }
 
@@ -341,7 +346,7 @@ func (p *statefulPF) run(args []string, stdin string) ([]byte, error) {
 }
 
 // pfNormalizedRules mimics pfctl -s rules: no comments or table definitions,
-// one "block return out quick on IF from any to <t>" line per interface, and
+// one "block drop out quick on IF from any to <t>" line per interface, and
 // any other rule line passed through.
 func pfNormalizedRules(loaded string) string {
 	var out []string
@@ -349,11 +354,11 @@ func pfNormalizedRules(loaded string) string {
 		line = strings.TrimSpace(line)
 		switch {
 		case line == "", strings.HasPrefix(line, "#"), strings.HasPrefix(line, "table "):
-		case strings.HasPrefix(line, "block return out quick on { "):
-			rest := strings.TrimPrefix(line, "block return out quick on { ")
+		case strings.HasPrefix(line, "block drop out quick on { "):
+			rest := strings.TrimPrefix(line, "block drop out quick on { ")
 			ifs := strings.Fields(rest[:strings.Index(rest, "}")])
 			for _, i := range ifs {
-				out = append(out, "block return out quick on "+i+" from any to <failclosed>")
+				out = append(out, "block drop out quick on "+i+" from any to <failclosed>")
 			}
 		default:
 			out = append(out, line)
@@ -385,34 +390,47 @@ func (p *statefulPF) disableByOther()    { p.enabled = false; p.tokens = map[str
 // only through a fresh token of its own, and status names the finding. Negative control: without a
 // Check, the same act leaves the block missing, so the restore comes from the watchdog.
 func TestFailClosedWatchdogRecovers(t *testing.T) {
-	acts := map[string]func(*statefulPF){
-		"anchor table missing or altered": (*statefulPF).reloadPFConf,
-		"anchor rules missing or altered": (*statefulPF).reloadAppleAnchor,
-		"pf disabled by another party":    (*statefulPF).disableByOther,
-	}
-	for want, act := range acts {
+	const rules = "-a " + failclosed.AnchorName + " -s rules"
+	const table = "-a " + failclosed.AnchorName + " -t " + failclosed.TableName + " -T show"
+	const load = "-a " + failclosed.AnchorName + " -f -"
+	const replace = "-a " + failclosed.AnchorName + " -t " + failclosed.TableName + " -T replace -f -"
+	for _, tc := range []struct {
+		act     func(*statefulPF)
+		finding string
+		calls   []string
+	}{
+		{(*statefulPF).disableByOther, "pf disabled by another party", []string{"-s info", "-E", load, replace}},
+		{(*statefulPF).reloadPFConf, "anchor rules missing or altered", []string{"-s info", rules, load, replace}},
+		{(*statefulPF).reloadAppleAnchor, "anchor rules missing or altered", []string{"-s info", rules, load, replace}},
+		{func(p *statefulPF) { p.table = "" }, "anchor table missing or altered", []string{"-s info", rules, table, load, replace}},
+	} {
+		want := tc.finding
 		p := &statefulPF{}
 		m := &failClosedManager{statePath: filepath.Join(resolvedTempDir(t), "fc.json"), pfctl: p.run, now: func() time.Time { return time.Date(2026, 11, 25, 14, 0, 0, 0, time.UTC) }}
 		if err := m.Apply(goodReq); err != nil {
 			t.Fatal(err)
 		}
+		p.calls = nil
 		if finding, err := m.Check(); finding != "" || err != nil {
 			t.Fatalf("%s: healthy check = %q, %v", want, finding, err)
 		}
-		act(p)
+		if !slices.Equal(p.calls, []string{"-s info", rules, table}) {
+			t.Fatalf("healthy check calls = %q", p.calls)
+		}
+		tc.act(p)
 		// Negative control: the act really removed the block.
-		if p.enabled && strings.Contains(p.rules, "block return") && p.table != "" {
+		if p.enabled && strings.Contains(p.rules, "block drop") && p.table != "" {
 			t.Fatalf("%s: simulated act did not remove the block", want)
 		}
-		if want == "anchor table missing or altered" {
-			// pf.conf reload empties rules too; the check reports the first missing piece.
-			want = "anchor rules missing or altered"
-		}
+		p.calls = nil
 		finding, err := m.Check()
 		if err != nil || finding != want {
 			t.Fatalf("check after act = %q, %v; want %q", finding, err, want)
 		}
-		if !p.enabled || !strings.Contains(p.rules, "block return out quick") || p.table == "" {
+		if !slices.Equal(p.calls, tc.calls) {
+			t.Fatalf("%s: calls = %q, want %q", want, p.calls, tc.calls)
+		}
+		if !p.enabled || !strings.Contains(p.rules, "block drop out quick") || p.table == "" {
 			t.Fatalf("%s: not restored: enabled=%v rules=%q table=%q", want, p.enabled, p.rules, p.table)
 		}
 		if len(p.tokens) != 1 {
@@ -611,14 +629,21 @@ func TestFailClosedStatusIsLive(t *testing.T) {
 	if !st.LiveChecked || !st.PFEnabled || !st.AnchorLoaded || st.LiveTableEntries != 2 || !st.Enforcing {
 		t.Fatalf("healthy status = %+v", st)
 	}
+	if finding, err := m.Check(); finding != "" || err != nil {
+		t.Fatalf("healthy check = %q, %v", finding, err)
+	}
 	p.disableByOther()
+	p.calls = nil
 	st, _ = m.Status()
-	if !st.Enabled || st.PFEnabled || st.Enforcing {
+	if !st.LiveChecked || !st.Enabled || st.PFEnabled || st.Enforcing {
 		t.Fatalf("status after pfctl -d = %+v, want enabled policy but not enforcing", st)
+	}
+	if !slices.Equal(p.calls, []string{"-s info"}) {
+		t.Fatalf("disabled status calls = %q", p.calls)
 	}
 	p.enabled = true
 	p.reloadAppleAnchor()
-	if st, _ = m.Status(); st.AnchorLoaded || st.Enforcing {
+	if st, _ = m.Status(); st.AnchorLoaded || st.Enforcing || !st.TableMatches || st.LiveTableEntries != len(goodReq.Table) {
 		t.Fatalf("status after anchor reload = %+v", st)
 	}
 }
@@ -652,10 +677,10 @@ func TestFailClosedWatchKeepsBoundUnderFight(t *testing.T) {
 		ticks <- time.Time{}
 	}
 	close(ticks)
-	m.watchTicks(10*time.Millisecond, ticks, stop, func(string, ...any) {})
+	m.watchTicks(failClosedWatchIntervalVPNCore, ticks, stop, func(string, ...any) {})
 	note := m.backoffNote
 	calls := p.infoChecks
-	if calls != 16 || !strings.Contains(note, "16 recoveries in a row") || !strings.Contains(note, "10ms") {
+	if calls != 16 || !strings.Contains(note, "16 recoveries in a row") || !strings.Contains(note, "checking every 15s") {
 		t.Fatalf("checks=%d note=%q", calls, note)
 	}
 }
@@ -666,7 +691,8 @@ func TestFailClosedWatchKeepsBoundUnderFight(t *testing.T) {
 func TestFailClosedLiveCompareIsExact(t *testing.T) {
 	for name, tamper := range map[string]func(*statefulPF){
 		"same-count wrong table": func(p *statefulPF) { p.table = "9.9.9.9/32\n8.8.8.8/32\n" },
-		"narrowed rule":          func(p *statefulPF) { p.rules = "block return out quick on en0 proto tcp to <failclosed> port 443\n" },
+		"narrowed rule":          func(p *statefulPF) { p.rules = "block drop out quick on en0 proto tcp to <failclosed> port 443\n" },
+		"legacy return rule":     func(p *statefulPF) { p.rules = "block return out quick on en0 from any to <failclosed>\n" },
 		"extra pass rule":        func(p *statefulPF) { p.rules += "pass out quick to <failclosed>\n" },
 	} {
 		p := &statefulPF{}
@@ -715,7 +741,7 @@ func TestFailClosedRefusesSymlinkedState(t *testing.T) {
 
 // Claim (BUG-005): macOS /sbin/pfctl unconditionally prints ALTQ notices to stderr
 // on every invocation. pfctlVPNCore must separate stdout from stderr so -s rules
-// and -T show are never polluted with ALTQ stderr lines (preventing infinite 5s
+// and -T show are never polluted with ALTQ stderr lines (preventing repeated
 // false recoveries), while -E still extracts Token from stderr and real foreign
 // rules on stdout are still rejected.
 func TestFailClosedPFCTLALTQStderrIgnoredWhileForeignRuleDetected(t *testing.T) {
@@ -740,7 +766,7 @@ func TestFailClosedPFCTLALTQStderrIgnoredWhileForeignRuleDetected(t *testing.T) 
 		case j == "-s info":
 			script += "printf 'Status: Enabled for 0 days 00:05:00\\n'\n"
 		case strings.HasSuffix(j, "-s rules"):
-			script += "printf 'block return out quick on en0 from any to <failclosed>\\n'\n"
+			script += "printf 'block drop out quick on en0 from any to <failclosed>\\n'\n"
 			if extraStdoutRule != "" {
 				script += "printf '%s\\n' " + strconv.Quote(extraStdoutRule) + "\n"
 			}

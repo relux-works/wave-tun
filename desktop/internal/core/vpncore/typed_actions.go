@@ -14,6 +14,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -241,12 +242,28 @@ func (d *serviceDaemon) handleSingBoxStart(request Request, logFile *os.File) (i
 func (d *serviceDaemon) startPreparedSingBox(request Request, logFile *os.File, dir, configPath, slot string) (int, string, error) {
 	writer := newPassedLogWriter(logFile, request.LogMaxLines)
 	cmd := execCommandVPNCore(d.cfg.ToolPath("sing-box"), "run", "-c", configPath)
+	cmd.Env = singBoxChildEnv(os.Environ())
 	cmd.Stdout = writer
 	cmd.Stderr = writer
 	return d.startManagedChildWithSlot(cmd, request.SetPGID, "", slot, func() {
 		_ = writer.Close()
 		_ = os.RemoveAll(dir)
 	}, "sing-box")
+}
+
+func singBoxChildEnv(base []string) []string {
+	// os.Environ has one entry per key. Replace an empty/whitespace setting with the default.
+	for i, entry := range base {
+		if value, found := strings.CutPrefix(entry, "GOMAXPROCS="); found {
+			if strings.TrimSpace(value) != "" {
+				return base
+			}
+			env := slices.Clone(base)
+			env[i] = "GOMAXPROCS=2"
+			return env
+		}
+	}
+	return append(slices.Clone(base), "GOMAXPROCS=2")
 }
 
 func (d *serviceDaemon) startManagedChild(cmd *exec.Cmd, setPGID bool, resultPath string, cleanup func(), kind ...string) (int, string, error) {
@@ -356,7 +373,14 @@ func (d *serviceDaemon) handleSCUtil(request Request) error {
 }
 
 func validateNetworkSetup(service string, servers []string, serviceOrder []byte) error {
-	if service == "" || strings.IndexFunc(service, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+	if err := validateNetworkService(service, serviceOrder); err != nil {
+		return err
+	}
+	return validateDNSServers(servers)
+}
+
+func validateNetworkService(service string, serviceOrder []byte) error {
+	if service == "" || hasControlChar(service) {
 		return errors.New("network service name is empty or contains control characters")
 	}
 	found := false
@@ -370,6 +394,10 @@ func validateNetworkSetup(service string, servers []string, serviceOrder []byte)
 	if !found {
 		return fmt.Errorf("network service %q is not present in service order", service)
 	}
+	return nil
+}
+
+func validateDNSServers(servers []string) error {
 	if len(servers) == 0 {
 		return errors.New("dns servers must contain IP addresses or the literal Empty")
 	}
@@ -390,12 +418,7 @@ func (d *serviceDaemon) handleNetworkSetup(request Request) error {
 	if err := validateNetworkSetup(request.Service, request.Servers, order); err != nil {
 		return err
 	}
-	args := append([]string{"-setdnsservers", request.Service}, request.Servers...)
-	output, err := runTypedCommand("/usr/sbin/networksetup", args, "")
-	if err != nil {
-		return fmt.Errorf("networksetup: %w (%s)", err, strings.TrimSpace(string(output)))
-	}
-	return nil
+	return applyDNSHandoff(request.Service, request.Servers)
 }
 
 func runTypedCommand(name string, args []string, stdin string) ([]byte, error) {
@@ -430,6 +453,14 @@ func runTypedCommandSplit(name string, args []string, stdin string) ([]byte, []b
 }
 
 func (d *serviceDaemon) handleResolverCleanup() error {
+	err := errors.Join(cleanupMarkedResolvers(), d.restoreOrphanedPACBackup())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vpn core: resolver/PAC cleanup: warning: %v\n", err)
+	}
+	return err
+}
+
+func cleanupMarkedResolvers() error {
 	entries, err := os.ReadDir(resolverDirVPNCore)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -443,7 +474,7 @@ func (d *serviceDaemon) handleResolverCleanup() error {
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		file, err := os.Open(path)
+		file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 		if err != nil {
 			return err
 		}

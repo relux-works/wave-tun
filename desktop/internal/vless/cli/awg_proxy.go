@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/relux-works/wave-tun/desktop/internal/vless/amnezia"
@@ -19,6 +21,14 @@ import (
 
 var awgSidecarExecutableFunc = defaultAWGSidecarExecutable
 var runAWGProxyFunc = awg.RunProxy
+var awgProxyLookupEnv = os.LookupEnv
+var awgProxySetGOMAXPROCS = runtime.GOMAXPROCS
+
+func applyAWGProxyGOMAXPROCS() {
+	if value, set := awgProxyLookupEnv("GOMAXPROCS"); !set || strings.TrimSpace(value) == "" {
+		awgProxySetGOMAXPROCS(2)
+	}
+}
 
 func defaultAWGSidecarExecutable() (string, error) {
 	path, err := os.Executable()
@@ -29,6 +39,7 @@ func defaultAWGSidecarExecutable() (string, error) {
 }
 
 func (a *App) runAWGProxy(args []string) int {
+	applyAWGProxyGOMAXPROCS()
 	fs := flag.NewFlagSet("_awg-proxy", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	configPath := fs.String("c", "", "Runtime configuration path")

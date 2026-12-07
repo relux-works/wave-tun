@@ -27,8 +27,9 @@ import (
 )
 
 const (
-	maxConcurrentConnections = 16
-	privateSocketFilename    = "vpn-core.sock"
+	defaultDaemonLogPathVPNCore = "/var/log/works.relux.vpn-core.log"
+	maxConcurrentConnections    = 16
+	privateSocketFilename       = "vpn-core.sock"
 )
 
 var (
@@ -525,9 +526,8 @@ func (d *serviceDaemon) serve() error {
 		return errors.New("peer credential verification is not configured")
 	}
 	d.restoreMaintenanceLease()
-	// Fail-closed rules come back before the socket is served, so a listed
-	// service is refused from the first moment after boot. Errors keep any
-	// rules already loaded and are reported, never fatal.
+	// Fail-closed rules come back first so listed services are refused from the
+	// earliest moment after boot, even if early-boot networksetup calls are slow.
 	if d.failClosed != nil {
 		if err := d.failClosed.ReapplyAtStart(); err != nil {
 			fmt.Fprintf(os.Stderr, "vpn core: fail-closed re-apply at start: %v\n", err)
@@ -538,6 +538,7 @@ func (d *serviceDaemon) serve() error {
 			fmt.Fprintf(os.Stderr, format, args...)
 		})
 	}
+	d.reconcileOrphanedHostStateAtStart()
 	publishedSocket, err := d.preparePublishedSocket()
 	if err != nil {
 		return err
@@ -651,10 +652,16 @@ func (d *serviceDaemon) handleConn(conn *net.UnixConn, requestID uint64) {
 	case "proc.ensure":
 		result, err := d.handleProcEnsure(*dispatch.ProcEnsure, logFile)
 		responseError(&response, err)
+		if err == nil && d.failClosed != nil {
+			d.failClosed.TriggerCheck()
+		}
 		response.PID, response.Handle, response.Slot, response.Kind, response.Running, response.Path = result.PID, result.Handle, result.Slot, result.Kind, result.Running, result.Path
 	case "proc.stop":
 		result, err := d.handleProcStop(*dispatch.ProcStop)
 		responseError(&response, err)
+		if err == nil && d.failClosed != nil {
+			d.failClosed.TriggerCheck()
+		}
 		response.Path, response.Stopped = result.Path, result.Stopped
 	case "proc.status":
 		filter := ProcStatusRequest{}
@@ -663,7 +670,11 @@ func (d *serviceDaemon) handleConn(conn *net.UnixConn, requestID uint64) {
 		}
 		response.Processes = d.children.status(filter)
 	case "net.dns":
-		responseError(&response, d.handleNetDNS(*dispatch.NetDNS))
+		err := d.handleNetDNS(*dispatch.NetDNS)
+		responseError(&response, err)
+		if err == nil && d.failClosed != nil {
+			d.failClosed.TriggerCheck()
+		}
 	case "net.route":
 		responseError(&response, d.handleNetRoute(*dispatch.NetRoute))
 	case "pf.anchor":
@@ -1065,7 +1076,11 @@ func RenderServicePlist(cfg ServiceConfig, binaryPath string, clientUID, clientG
 	} {
 		builder.WriteString(`    <string>` + plistEscape(value) + `</string>` + "\n")
 	}
-	builder.WriteString("  </array>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n</dict>\n</plist>\n")
+	builder.WriteString("  </array>\n")
+	for _, key := range []string{"StandardOutPath", "StandardErrorPath"} {
+		fmt.Fprintf(&builder, "  <key>%s</key>\n  <string>%s</string>\n", key, plistEscape(defaultDaemonLogPathVPNCore))
+	}
+	builder.WriteString("  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n</dict>\n</plist>\n")
 	return []byte(builder.String())
 }
 

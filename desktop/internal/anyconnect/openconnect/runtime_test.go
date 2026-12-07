@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -690,15 +691,109 @@ func TestConnectRefusesConcurrentStartupForSameCache(t *testing.T) {
 	}
 }
 
+func TestConnectPreflightOrphanCleanup(t *testing.T) {
+	authFailed := errors.New("authentication fixture stopped")
+	cleanupFailed := errors.New("cleanup fixture stopped")
+	for _, tc := range []struct {
+		name, artifact            string
+		dryRun, active, untracked bool
+		cleanupErr, wantErr       error
+		want                      []string
+	}{
+		{name: "PAC", artifact: "PAC", wantErr: authFailed, want: []string{"cleanup", "authenticate"}},
+		{name: "resolver", artifact: "resolver", wantErr: authFailed, want: []string{"cleanup", "authenticate"}},
+		{name: "dry run", artifact: "PAC", dryRun: true},
+		{name: "active session", artifact: "PAC", active: true},
+		{name: "untracked session", artifact: "PAC", untracked: true, wantErr: authFailed, want: []string{"authenticate"}},
+		{name: "cleanup failure", artifact: "PAC", cleanupErr: cleanupFailed, wantErr: cleanupFailed, want: []string{"cleanup"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := time.Now()
+			withIdentitySeams(t, "openconnect", started, nil)
+			withConnectIdentitySeams(t)
+			cache, resolverDir := resolverHistoryForTest(t, "corp.example.invalid")
+			if tc.active {
+				if err := SaveCurrent(cache, CurrentSession{ID: "active", PID: 4242, ProcessComm: "openconnect", ProcessStart: started}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.untracked {
+				listOpenConnectProcessesOpenConnect = func() ([]openConnectProcess, error) {
+					return []openConnectProcess{{PID: 4242, Args: []string{"openconnect", "198.51.100.10"}}}, nil
+				}
+			}
+			artifact, contents := pacBackupPath, "Wi-Fi\tYes\thttps://corp-pac.example.invalid/previous.pac\n"
+			if tc.artifact == "resolver" {
+				artifact = filepath.Join(resolverDir, "corp.example.invalid")
+				contents = "# Added by openconnect-tun DNS shim\nnameserver 198.51.100.10\n"
+			}
+			if err := os.WriteFile(artifact, []byte(contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			previousState, previousAvailable, previousCleanup := detectStateOpenConnect, vpnCoreAvailableOpenConnect, vpnCoreCleanupResolversOpenConnect
+			t.Cleanup(func() {
+				detectStateOpenConnect, vpnCoreAvailableOpenConnect, vpnCoreCleanupResolversOpenConnect = previousState, previousAvailable, previousCleanup
+			})
+			detectStateOpenConnect = func() (State, string, error) { return StateDisconnected, "", nil }
+			vpnCoreAvailableOpenConnect = func(vpncore.ServiceConfig) bool { return true }
+			var calls []string
+			vpnCoreCleanupResolversOpenConnect = func(vpncore.ServiceConfig) error {
+				calls = append(calls, "cleanup")
+				if tc.cleanupErr != nil {
+					return tc.cleanupErr
+				}
+				return os.Remove(artifact)
+			}
+			cleanupOrphanedResolverStateOpenConnect = func(dir string) (bool, error) {
+				if tc.dryRun || tc.active {
+					t.Fatal("pre-connect cleanup ran during dry-run or with an active session")
+				}
+				return cleanupOrphanedResolverState(dir)
+			}
+			authenticateOpenConnect = func(string, ConnectOptions, string, io.Writer, io.Writer) (*authResult, error) {
+				calls = append(calls, "authenticate")
+				if !tc.untracked {
+					if _, err := os.Lstat(artifact); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("artifact present at authentication: %v", err)
+					}
+				}
+				return nil, authFailed
+			}
+			_, err := Connect(ConnectOptions{
+				Server: "203.0.113.10", Mode: ConnectModeSplitInclude, CacheDir: cache,
+				DryRun: tc.dryRun, PrivilegedMode: PrivilegedModeDirect, SuppressReconcile: true,
+			})
+			if tc.active {
+				if err == nil || !strings.Contains(err.Error(), "already active") {
+					t.Fatalf("Connect() error = %v, want active session refusal", err)
+				}
+			} else if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Connect() error = %v, want %v", err, tc.wantErr)
+			}
+			if !reflect.DeepEqual(calls, tc.want) {
+				t.Fatalf("calls = %v, want %v", calls, tc.want)
+			}
+			if tc.dryRun || tc.active || tc.untracked || tc.cleanupErr != nil {
+				if got, err := os.ReadFile(artifact); err != nil || string(got) != contents {
+					t.Fatalf("orphan fixture changed: %q, err=%v", got, err)
+				}
+			}
+		})
+	}
+}
+
 func TestConnectRepeatsUntrackedSessionScanImmediatelyBeforeDispatch(t *testing.T) {
 	previousLookPath := execLookPathOpenConnect
 	previousProcesses := listOpenConnectProcessesOpenConnect
 	previousAuthenticate := authenticateOpenConnect
+	previousCleanup := cleanupOrphanedResolverStateOpenConnect
 	t.Cleanup(func() {
 		execLookPathOpenConnect = previousLookPath
 		listOpenConnectProcessesOpenConnect = previousProcesses
 		authenticateOpenConnect = previousAuthenticate
+		cleanupOrphanedResolverStateOpenConnect = previousCleanup
 	})
+	cleanupOrphanedResolverStateOpenConnect = func(string) (bool, error) { return false, nil }
 
 	execLookPathOpenConnect = func(name string) (string, error) {
 		if name == "openconnect" {
@@ -3162,6 +3257,8 @@ func TestConnectFailsBeforeSessionArtifactsWhenSudoUnavailableNonInteractive(t *
 	prevLookPath := execLookPathOpenConnect
 	prevCmd := execCommandOpenConnect
 	prevTTY := stdinSupportsPromptOpenConnect
+	previousCleanup := cleanupOrphanedResolverStateOpenConnect
+	cleanupOrphanedResolverStateOpenConnect = func(string) (bool, error) { return false, nil }
 	execLookPathOpenConnect = func(name string) (string, error) {
 		switch name {
 		case "openconnect":
@@ -3183,6 +3280,7 @@ func TestConnectFailsBeforeSessionArtifactsWhenSudoUnavailableNonInteractive(t *
 		execLookPathOpenConnect = prevLookPath
 		execCommandOpenConnect = prevCmd
 		stdinSupportsPromptOpenConnect = prevTTY
+		cleanupOrphanedResolverStateOpenConnect = previousCleanup
 	})
 
 	_, err := Connect(ConnectOptions{

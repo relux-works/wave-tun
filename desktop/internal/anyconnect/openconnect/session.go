@@ -33,6 +33,8 @@ const (
 )
 
 var cleanupOrphanedResolverStateOpenConnect = cleanupOrphanedResolverState
+var orphanedPACBackupPresentOpenConnect = orphanedPACBackupPresent
+var orphanCleanupNetworksetupOpenConnect = defaultNetworksetup
 var resolverDirOpenConnect = "/etc/resolver"
 var detectStateOpenConnect = DetectState
 var getConnectionInfoOpenConnect = GetConnectionInfo
@@ -1083,56 +1085,83 @@ func joinOrNone(values []string) string {
 }
 
 func cleanupOrphanedResolverState(cacheDir string) (bool, error) {
-	// Check for artifacts first so a stop with nothing to clean never waits on a Cisco probe.
-	if !orphanedResolverArtifactsPresent(cacheDir) {
+	// Skip host probes when neither resolver artifacts nor a local/root-only PAC
+	// backup needs root helper inspection.
+	hasResolvers := orphanedResolverArtifactsPresent(cacheDir)
+	helperCfg := DefaultPrivilegedHelperConfig()
+	helperAvail := helperAvailable(helperCfg)
+	hasPAC, pacUncertain := orphanedPACBackupPresentOpenConnect(helperAvail)
+	if !hasResolvers && !hasPAC && !pacUncertain {
 		return false, nil
 	}
-	// Cleanup removes only /etc/resolver files with openconnect-tun first-line markers,
-	// so an unknown Cisco state must not block removal of our own artifacts.
-	if state, _, err := detectStateOpenConnect(); err == nil && state == StateConnected {
+	// The backup is shared by all OpenConnect sessions, including untracked ones.
+	processes, err := listOpenConnectProcessesOpenConnect()
+	if err != nil {
+		return false, err
+	}
+	if len(processes) != 0 {
+		return false, nil
+	}
+	if state, _, _ := detectStateOpenConnect(); state == StateConnected {
 		return false, nil
 	}
 
 	cacheDir = ResolveCacheDir(cacheDir)
-	if err := os.MkdirAll(RuntimeDir(cacheDir), 0o755); err != nil {
-		return true, fmt.Errorf("prepare orphan cleanup runtime dir: %w", err)
-	}
-	logPath := filepath.Join(RuntimeDir(cacheDir), orphanCleanupLogName)
-	helperCfg := DefaultPrivilegedHelperConfig()
-	if helperAvailable(helperCfg) {
+	cleaned := hasResolvers || hasPAC
+	if helperAvail {
+		// vpncore's resolver_cleanup RPC owns both marked /etc/resolver/* files
+		// and root-only PAC backup restoration without needing sudo.
 		if err := vpnCoreCleanupResolversOpenConnect(helperCfg); err != nil {
-			return true, fmt.Errorf("run orphan cleanup via helper: %w", err)
+			return cleaned, fmt.Errorf("run orphan cleanup via helper: %w", err)
 		}
-	} else {
-		command := []string{"/bin/sh", "-c", orphanedResolverCleanupScript()}
-		mode, _, err := resolvePrivilegedMode(PrivilegedModeAuto)
-		if err != nil {
-			return true, fmt.Errorf("resolve privileged mode for orphan cleanup: %w", err)
-		}
-		if mode == PrivilegedModeSudo {
-			if err := ensureSudoCredentials(); err != nil {
-				return true, fmt.Errorf("sudo authentication for orphan cleanup: %w", err)
-			}
-		}
-		execName, execArgs := elevatedCommand(mode, command...)
-		cmd := execCommandOpenConnect(execName, execArgs...)
-		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if err != nil {
-			return true, fmt.Errorf("open orphan cleanup log: %w", err)
-		}
-		cmd.Stdout = logFile
-		cmd.Stderr = logFile
-		runErr := cmd.Run()
-		_ = logFile.Close()
-		if runErr != nil {
-			return true, fmt.Errorf("run orphan cleanup: %w", runErr)
-		}
+	} else if err := runOrphanedOpenConnectCleanup(cacheDir, orphanedResolverCleanupScript()); err != nil {
+		return cleaned, err
 	}
 
 	if orphanedResolverArtifactsPresent(cacheDir) {
-		return true, fmt.Errorf("orphaned openconnect resolver artifacts still present after cleanup")
+		return cleaned, errors.New("orphaned openconnect resolver artifacts still present after cleanup")
 	}
-	return true, nil
+	if hasPAC {
+		if _, err := os.Lstat(pacBackupPath); !errors.Is(err, os.ErrNotExist) {
+			return cleaned, errors.New("could not verify removal of orphaned openconnect PAC backup")
+		}
+	}
+	return cleaned, nil
+}
+
+func runOrphanedOpenConnectCleanup(cacheDir, script string) error {
+	if err := os.MkdirAll(RuntimeDir(cacheDir), 0o755); err != nil {
+		return fmt.Errorf("prepare orphan cleanup runtime dir: %w", err)
+	}
+	if err := ensureSudoCredentials(); err != nil {
+		return fmt.Errorf("sudo authentication for orphan cleanup: %w", err)
+	}
+	execName, execArgs := elevatedCommand(PrivilegedModeSudo, "/bin/sh", "-c", script)
+	cmd := execCommandOpenConnect(execName, execArgs...)
+	logPath := filepath.Join(RuntimeDir(cacheDir), orphanCleanupLogName)
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("open orphan cleanup log: %w", err)
+	}
+	defer logFile.Close()
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("run orphan cleanup: %w; inspect %s", err, logPath)
+	}
+	return nil
+}
+
+func orphanedPACBackupPresent(helperAvail bool) (present bool, uncertain bool) {
+	info, err := os.Lstat(pacBackupPath)
+	switch {
+	case err == nil:
+		return info.Mode().IsRegular(), false
+	case errors.Is(err, os.ErrPermission):
+		return false, helperAvail
+	default:
+		return false, false
+	}
 }
 
 func orphanedResolverArtifactsPresent(cacheDir string) bool {
@@ -1194,20 +1223,37 @@ func orphanedResolverCleanupScript() string {
 	return `set -eu
 
 resolver_dir=` + shellQuote(resolverDirOpenConnect) + `
-if [ ! -d "$resolver_dir" ]; then
+if [ -d "$resolver_dir" ]; then
+  for f in "$resolver_dir"/*; do
+    [ -L "$f" ] && continue
+    [ -f "$f" ] || continue
+    first_line=$(head -n 1 "$f" 2>/dev/null || true)
+    case "$first_line" in
+      '# Added by openconnect-tun DNS shim'*|'# Added by openconnect-tun public bypass'*)
+        rm -f "$f"
+        ;;
+    esac
+  done
+fi
+` + orphanedPACCleanupScript()
+}
+
+func orphanedPACCleanupScript() string {
+	return `pac_backup_file=` + shellQuote(pacBackupPath) + `
+if [ -L "$pac_backup_file" ] || [ ! -f "$pac_backup_file" ]; then
+  exit 0
+fi
+if [ ! -s "$pac_backup_file" ]; then
+  rm -f "$pac_backup_file"
   exit 0
 fi
 
-for f in "$resolver_dir"/*; do
-  [ -L "$f" ] && continue
-  [ -f "$f" ] || continue
-  first_line=$(head -n 1 "$f" 2>/dev/null || true)
-  case "$first_line" in
-    '# Added by openconnect-tun DNS shim'*|'# Added by openconnect-tun public bypass'*)
-      rm -f "$f"
-      ;;
-  esac
-done
+helper_dir=$(/usr/bin/mktemp -d /tmp/openconnect-pac.XXXXXXXX)
+trap 'rm -rf "$helper_dir"' EXIT
+log_file=/dev/stderr
+` + pacProxyShellBlock(nil, pacBackupPath, orphanCleanupNetworksetupOpenConnect) + `
+restore_pac_proxy
+[ ! -e "$pac_backup_file" ] && [ ! -L "$pac_backup_file" ]
 `
 }
 

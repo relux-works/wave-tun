@@ -100,9 +100,9 @@ type FailClosedRequest struct {
 	Table      []string `json:"table,omitempty"`
 }
 
-// failClosedWatchIntervalVPNCore bounds how long a lost anchor or a disabled pf
-// goes unnoticed. pf offers no change notification, so the helper polls.
-var failClosedWatchIntervalVPNCore = 5 * time.Second
+// The watchdog polls pf every 15 seconds in steady state. Tunnel and RPC
+// transitions can request an immediate check with TriggerCheck.
+var failClosedWatchIntervalVPNCore = 15 * time.Second
 
 // FailClosedStatus is the public fail-closed state; the pf token stays private.
 type FailClosedStatus struct {
@@ -147,13 +147,31 @@ type failClosedManager struct {
 	now        func() time.Time
 	interfaces func() ([]string, error)
 	logf       func(string, ...any)
+	triggerCh  chan struct{}
 	// backoffNote describes the watchdog's current retry pace (guarded by mu).
 	backoffNote string
 }
 
 func newFailClosedManager() *failClosedManager {
-	return &failClosedManager{statePath: failClosedStatePathVPNCore, pfctl: pfctlVPNCore, now: time.Now, interfaces: physicalInterfacesVPNCore,
-		logf: func(format string, args ...any) { fmt.Fprintf(os.Stderr, format, args...) }}
+	return &failClosedManager{
+		statePath:  failClosedStatePathVPNCore,
+		pfctl:      pfctlVPNCore,
+		now:        time.Now,
+		interfaces: physicalInterfacesVPNCore,
+		logf:       func(format string, args ...any) { fmt.Fprintf(os.Stderr, format, args...) },
+		triggerCh:  make(chan struct{}, 1),
+	}
+}
+
+// TriggerCheck wakes the watchdog. Multiple requests can share one pending check.
+func (m *failClosedManager) TriggerCheck() {
+	if m == nil || m.triggerCh == nil {
+		return
+	}
+	select {
+	case m.triggerCh <- struct{}{}:
+	default:
+	}
 }
 
 // coveredInterfaces is the union of the requested and currently existing
@@ -421,7 +439,7 @@ func (m *failClosedManager) ReapplyAtStart() error {
 	return m.applyLocked(st, st.Interfaces, table, anchor)
 }
 
-// Status reports the stored state without touching pf.
+// Status reports the stored policy and reads current enforcement from pf when enabled.
 func (m *failClosedManager) Status() (FailClosedStatus, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -438,7 +456,7 @@ func (m *failClosedManager) Status() (FailClosedStatus, error) {
 	if !st.Enabled {
 		return out, nil
 	}
-	f, err := m.readLiveLocked()
+	f, err := m.readLiveLocked(st.Interfaces, false)
 	if err != nil {
 		out.LiveError = err.Error()
 		return out, nil
@@ -461,18 +479,21 @@ type liveFacts struct {
 }
 
 // ourRuleRE is pf's normalized form of the rendered block rule, one line per
-// interface ("block return out quick on en0 from any to <failclosed>").
-var ourRuleRE = regexp.MustCompile(`^block return out quick on ([a-z]+[0-9]+) (?:from any )?to <` + failclosed.TableName + `>$`)
+// interface ("block drop out quick on en0 from any to <failclosed>").
+var ourRuleRE = regexp.MustCompile(`^block drop out quick on ([a-z]+[0-9]+) (?:from any )?to <` + failclosed.TableName + `>$`)
 
-// readLiveLocked queries pf for the enable status, our anchor's rules and
-// the table entries.
-func (m *failClosedManager) readLiveLocked() (liveFacts, error) {
+// readLiveLocked reads rules and table entries only while pf is enabled.
+// The watchdog can skip the table once a rule mismatch warrants repair.
+func (m *failClosedManager) readLiveLocked(ifaces []string, checkTableIfRulesMatch bool) (liveFacts, error) {
 	f := liveFacts{rulesPerIface: map[string]bool{}}
 	info, err := m.run([]string{"-s", "info"}, "")
 	if err != nil {
 		return f, err
 	}
 	f.pfEnabled = pfStatusEnabledRE.Match(info)
+	if !f.pfEnabled {
+		return f, nil
+	}
 	rules, err := m.run([]string{"-a", failclosed.AnchorName, "-s", "rules"}, "")
 	if err != nil {
 		return f, err
@@ -487,6 +508,9 @@ func (m *failClosedManager) readLiveLocked() (liveFacts, error) {
 			continue
 		}
 		f.foreignRules++
+	}
+	if checkTableIfRulesMatch && !f.anchorMatches(ifaces) {
+		return f, nil
 	}
 	entries, err := m.run([]string{"-a", failclosed.AnchorName, "-t", failclosed.TableName, "-T", "show"}, "")
 	if err == nil {
@@ -539,7 +563,7 @@ func (f liveFacts) tableMatches(stored []string) bool {
 // inspectLocked compares pf's live state with the stored policy and names the
 // first difference ("" when everything matches).
 func (m *failClosedManager) inspectLocked(st failClosedState) (string, error) {
-	f, err := m.readLiveLocked()
+	f, err := m.readLiveLocked(st.Interfaces, true)
 	if err != nil {
 		return "", err
 	}
@@ -605,10 +629,8 @@ func (m *failClosedManager) Check() (string, error) {
 	return finding, m.save(st)
 }
 
-// watch runs Check every interval until stop is closed. Detection stays at
-// one interval even when another party keeps undoing the block (contract:
-// 5 s); only the log is thinned after three recoveries in a row, and status
-// reports the streak.
+// watch checks on every tick and trigger until stop is closed. Triggers leave
+// the ticker running on its original schedule. Repeated repairs thin the log.
 func (m *failClosedManager) watch(interval time.Duration, stop <-chan struct{}, logf func(string, ...any)) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -625,6 +647,7 @@ func (m *failClosedManager) watchTicks(interval time.Duration, ticks <-chan time
 			if !ok {
 				return
 			}
+		case <-m.triggerCh:
 		}
 		finding, err := m.Check()
 		switch {
