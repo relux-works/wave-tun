@@ -441,3 +441,73 @@ func TestQuarantineRefusesSymlinkDestination(t *testing.T) {
 		t.Fatalf("symlink quarantine target modified: %q (%v)", data, err)
 	}
 }
+
+func TestRestoreIdleHostStateRPCUnifiesDNSResolversAndPAC(t *testing.T) {
+	// Proves RestoreIdleHostState / net.dns resolver_cleanup (used by wave-tun stop
+	// and wave-tun down <last>) executes the exact same unified idempotent routine
+	// as vpn-core boot recovery: restoring DNS handoff, PAC backup, and managed
+	// /etc/resolver/* files with zero persistent residue while preserving fail-closed PF.
+	f := newRecoveryFixture(t)
+	restoreReq := Request{Action: "net.dns", NetDNS: &NetDNSRequest{Op: "resolver_cleanup"}}
+
+	// 1. Seed DNS handoff journal, PAC backup, managed + foreign /etc/resolver/* files.
+	if err := (dnsHandoffState{Services: map[string]dnsHandoffRecord{
+		"Wi-Fi": {AppliedServers: []string{"203.0.113.10"}, RestoreServers: []string{"Empty"}},
+	}}).save(); err != nil {
+		t.Fatal(err)
+	}
+	const oldPAC = "https://corp-pac.example.invalid/original.pac"
+	writeRecoveryFixture(t, pacBackupPathVPNCore, "Wi-Fi\tYes\t"+oldPAC+"\n")
+	ownedResolver := filepath.Join(resolverDirVPNCore, "corp.example.invalid")
+	foreignResolver := filepath.Join(resolverDirVPNCore, "other.example.invalid")
+	writeRecoveryFixture(t, ownedResolver, "# Added by openconnect-tun DNS shim\nnameserver 198.51.100.10\n")
+	writeRecoveryFixture(t, foreignResolver, "# Foreign resolver\nnameserver 198.51.100.20\n")
+
+	// 2. While a sing-box tunnel is still live, idle restore must NOT strip Wi-Fi DNS,
+	//    but still cleans orphaned OpenConnect resolvers and PAC when openconnect is down.
+	liveProcessCheckVPNCore = func(name string) bool { return name == "sing-box" }
+	if r := primitiveRPC(t, f.d, restoreReq); !r.OK {
+		t.Fatalf("restore RPC (sing-box live) error = %s", r.Error)
+	}
+	assertRecoveryFileAbsent(t, ownedResolver)
+	assertRecoveryFileAbsent(t, pacBackupPathVPNCore)
+	if _, err := os.Stat(dnsHandoffStatePathVPNCore); err != nil {
+		t.Fatalf("dns-handoff.json was removed while sing-box is live: %v", err)
+	}
+	if !reflect.DeepEqual(f.calls, [][]string{
+		{"-setautoproxyurl", "Wi-Fi", oldPAC},
+		{"-setautoproxystate", "Wi-Fi", "on"},
+	}) {
+		t.Fatalf("unexpected calls while sing-box live: %v", f.calls)
+	}
+
+	// 3. Re-seed PAC + resolver, stop all tunnels -> unified restore cleans ALL 3 artifacts.
+	writeRecoveryFixture(t, pacBackupPathVPNCore, "Wi-Fi\tNo\t(null)\n")
+	writeRecoveryFixture(t, ownedResolver, "# Added by openconnect-tun public bypass\n")
+	f.calls, f.flushes = nil, 0
+	liveProcessCheckVPNCore = func(string) bool { return false }
+	if r := primitiveRPC(t, f.d, restoreReq); !r.OK {
+		t.Fatalf("restore RPC (all idle) error = %s", r.Error)
+	}
+	assertRecoveryFileAbsent(t, dnsHandoffStatePathVPNCore)
+	assertRecoveryFileAbsent(t, pacBackupPathVPNCore)
+	assertRecoveryFileAbsent(t, ownedResolver)
+	if data, err := os.ReadFile(foreignResolver); err != nil || !strings.Contains(string(data), "Foreign resolver") {
+		t.Fatalf("foreign resolver altered: %q (%v)", data, err)
+	}
+	if !reflect.DeepEqual(f.calls, [][]string{
+		{"-setdnsservers", "Wi-Fi", "Empty"},
+		{"-setautoproxystate", "Wi-Fi", "off"},
+	}) || f.flushes != 1 {
+		t.Fatalf("idle restore calls=%v flushes=%d", f.calls, f.flushes)
+	}
+
+	// 4. Repeat call when already clean is a strict idempotent no-op.
+	f.calls, f.flushes = nil, 0
+	if r := primitiveRPC(t, f.d, restoreReq); !r.OK {
+		t.Fatalf("second restore RPC error = %s", r.Error)
+	}
+	if len(f.calls) != 0 || f.flushes != 0 {
+		t.Fatalf("idempotent repeat mutated host state: calls=%v flushes=%d", f.calls, f.flushes)
+	}
+}

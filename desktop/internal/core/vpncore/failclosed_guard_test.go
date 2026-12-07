@@ -28,6 +28,9 @@ func init() {
 		panic(err)
 	}
 	failClosedStatePathVPNCore = filepath.Join(dir, "failclosed.json")
+	dnsHandoffStatePathVPNCore = filepath.Join(dir, "dns-handoff.json")
+	pacBackupPathVPNCore = filepath.Join(dir, "pac-proxy-backup.tsv")
+	liveProcessCheckVPNCore = func(string) bool { return false }
 	pfctlVPNCore = func([]string, string) ([]byte, error) { return nil, errTestReachedRealPFCTL }
 	// Any test that reaches the privileged runner or sudo without its own seam fails instead of
 	// running sudo, launchctl, pfctl or rm as root on the host.

@@ -89,18 +89,20 @@ type StackStatus struct {
 	Members []MemberState
 }
 type CoordinatorOptions struct {
-	Providers  map[ProviderKind]TunnelProvider
-	Resolve    ResolveMemberFunc
-	Configured []MemberSpec
-	StatePath  string
+	Providers     map[ProviderKind]TunnelProvider
+	Resolve       ResolveMemberFunc
+	Configured    []MemberSpec
+	StatePath     string
+	OnIdleRestore func(context.Context) error
 }
 type Coordinator struct {
-	mu         sync.Mutex
-	providers  map[ProviderKind]TunnelProvider
-	resolve    ResolveMemberFunc
-	configured []MemberSpec
-	statePath  string
-	memory     ActiveStackState
+	mu            sync.Mutex
+	providers     map[ProviderKind]TunnelProvider
+	resolve       ResolveMemberFunc
+	configured    []MemberSpec
+	statePath     string
+	onIdleRestore func(context.Context) error
+	memory        ActiveStackState
 }
 
 func NewCoordinator(opts CoordinatorOptions) *Coordinator {
@@ -108,7 +110,7 @@ func NewCoordinator(opts CoordinatorOptions) *Coordinator {
 	for k, p := range opts.Providers {
 		providers[k] = p
 	}
-	return &Coordinator{providers: providers, resolve: opts.Resolve, configured: append([]MemberSpec(nil), opts.Configured...), statePath: opts.StatePath, memory: ActiveStackState{Version: 1}}
+	return &Coordinator{providers: providers, resolve: opts.Resolve, configured: append([]MemberSpec(nil), opts.Configured...), statePath: opts.StatePath, onIdleRestore: opts.OnIdleRestore, memory: ActiveStackState{Version: 1}}
 }
 func ParseSelector(selector string) (MemberSpec, error) {
 	parts := strings.Split(selector, "/")
@@ -796,7 +798,11 @@ func (c *Coordinator) Down(ctx context.Context, selector string, opts DownOption
 				}
 			}
 			merged := mergeActiveWithTrackedInactive(active, kept, parsed.Server)
-			return StackReport{Verdict: VerdictClose, State: stateFor(active), Members: merged}, nil
+			state := stateFor(active)
+			if err := c.restoreHostStateIfIdle(ctx, state); err != nil {
+				return failedReport(refusal(ProviderStartFailed, StateStopping, selector, err))
+			}
+			return StackReport{Verdict: VerdictClose, State: state, Members: merged}, nil
 		}
 		stopped, err := c.providers[target.Spec.Kind].Stop(ctx, target.Spec, opts.Force, defaultTimeout(opts.Timeout))
 		if err != nil || stopped.Active {
@@ -826,8 +832,19 @@ func (c *Coordinator) Down(ctx context.Context, selector string, opts DownOption
 		if err := c.save(persisted); err != nil {
 			return failedReport(refusal(ProviderStartFailed, StateStopping, selector, err))
 		}
-		return StackReport{Verdict: VerdictClose, State: stateFor(remaining), Members: persisted, Transitions: []State{StateStopping, stateFor(remaining)}}, nil
+		state := stateFor(remaining)
+		if err := c.restoreHostStateIfIdle(ctx, state); err != nil {
+			return failedReport(refusal(ProviderStartFailed, StateStopping, selector, err))
+		}
+		return StackReport{Verdict: VerdictClose, State: state, Members: persisted, Transitions: []State{StateStopping, state}}, nil
 	})
+}
+
+func (c *Coordinator) restoreHostStateIfIdle(ctx context.Context, state State) error {
+	if state != StateIdle || c.onIdleRestore == nil {
+		return nil
+	}
+	return c.onIdleRestore(ctx)
 }
 func healthy(m MemberState) bool {
 	return m.Active && (m.Status == "active" || m.Status == "healthy" || m.Status == "connected" || m.Status == "")
@@ -863,6 +880,9 @@ func (c *Coordinator) StopStack(ctx context.Context, opts DownOptions) (StackRep
 		}
 		if len(failures) > 0 {
 			return failedReport(refusal(ProviderStartFailed, StateStopping, "", errors.Join(failures...)))
+		}
+		if err := c.restoreHostStateIfIdle(ctx, StateIdle); err != nil {
+			return failedReport(refusal(ProviderStartFailed, StateStopping, "", err))
 		}
 		return StackReport{Verdict: VerdictClose, State: StateIdle, Members: remaining, Transitions: []State{StateStopping, StateIdle}}, nil
 	})

@@ -296,10 +296,15 @@ func TestPrimitiveReadActionsBypassMutationAndDrain(t *testing.T) {
 
 func TestPrimitiveDNSAndRouteRoundTrip(t *testing.T) {
 	d := primitiveDaemon(t)
+	stateDir := resolvedTempDir(t)
 	oldContext, oldOrder, oldResolver, oldRoute := execCommandContextVPNCore, networkServiceOrderVPNCore, resolverDirVPNCore, runNetRouteVPNCore
+	oldDNSState, oldPACState := dnsHandoffStatePathVPNCore, pacBackupPathVPNCore
 	defer func() {
 		execCommandContextVPNCore, networkServiceOrderVPNCore, resolverDirVPNCore, runNetRouteVPNCore = oldContext, oldOrder, oldResolver, oldRoute
+		dnsHandoffStatePathVPNCore, pacBackupPathVPNCore = oldDNSState, oldPACState
 	}()
+	dnsHandoffStatePathVPNCore = filepath.Join(stateDir, "dns-handoff.json")
+	pacBackupPathVPNCore = filepath.Join(stateDir, "pac-proxy-backup.tsv")
 	var commands [][]string
 	execCommandContextVPNCore = func(ctx context.Context, name string, args ...string) *exec.Cmd {
 		commands = append(commands, append([]string{name}, args...))
@@ -316,11 +321,21 @@ func TestPrimitiveDNSAndRouteRoundTrip(t *testing.T) {
 			t.Fatal(r.Error)
 		}
 	}
-	if !reflect.DeepEqual(commands, [][]string{{"/usr/sbin/scutil"}, {"/usr/sbin/networksetup", "-setdnsservers", "Wi-Fi", "1.1.1.1"}}) {
-		t.Fatalf("DNS command mismatch: %v", commands)
+	wantCommands := [][]string{
+		{"/usr/sbin/scutil"},
+		{"/usr/sbin/networksetup", "-setdnsservers", "Wi-Fi", "1.1.1.1"},
+		{"/usr/sbin/networksetup", "-setdnsservers", "Wi-Fi", "Empty"},
+		{"/usr/bin/dscacheutil", "-flushcache"},
+		{"/usr/bin/killall", "-HUP", "mDNSResponder"},
+	}
+	if !reflect.DeepEqual(commands, wantCommands) {
+		t.Fatalf("DNS command mismatch:\ngot:  %v\nwant: %v", commands, wantCommands)
 	}
 	if _, err := os.Stat(marked); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("resolver not cleaned")
+	}
+	if _, err := os.Stat(dnsHandoffStatePathVPNCore); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("dns-handoff journal not retired after idle resolver_cleanup")
 	}
 	for _, req := range []NetDNSRequest{{Op: "scutil", Stdin: "set State:/Network/Global/DNS\n"}, {Op: "scutil", Stdin: "d.init\n", Service: "Wi-Fi"}, {Op: "networksetup", Service: "Unknown", Servers: []string{"1.1.1.1"}}, {Op: "networksetup", Service: "Wi-Fi", Servers: []string{"1.1.1.1;id"}}, {Op: "networksetup", Service: "Wi-Fi", Servers: []string{"Empty"}, Stdin: "quit"}, {Op: "resolver_cleanup", Servers: []string{"1.1.1.1"}}, {Op: "unknown"}} {
 		if r := primitiveRPC(t, d, Request{Action: "net.dns", NetDNS: &req}); r.OK {
@@ -551,6 +566,7 @@ func TestLegacyClientsFallbackOnlyAfterOldDaemonRefusal(t *testing.T) {
 		{"net.dns", "dns.scutil", func(c ServiceConfig, _ string) error { return RunSCUtil(c, "d.init\nquit\n") }},
 		{"net.dns", "dns.networksetup", func(c ServiceConfig, _ string) error { return RunNetworkSetup(c, "Wi-Fi", []string{"Empty"}) }},
 		{"net.dns", "resolver.cleanup", func(c ServiceConfig, _ string) error { return CleanupResolvers(c) }},
+		{"net.dns", "resolver.cleanup", func(c ServiceConfig, _ string) error { return RestoreIdleHostState(c) }},
 		{"pf.anchor", "failclosed.apply", func(c ServiceConfig, _ string) error { return ApplyFailClosed(c, goodReq.Interfaces, goodReq.Table) }},
 		{"pf.anchor", "failclosed.clear", func(c ServiceConfig, _ string) error { return ClearFailClosed(c) }},
 		{"pf.anchor", "failclosed.status", func(c ServiceConfig, _ string) error { _, err := FailClosedState(c); return err }},

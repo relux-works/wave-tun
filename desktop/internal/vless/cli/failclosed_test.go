@@ -611,6 +611,83 @@ func TestStopDownAndFailedStartKeepFailClosedArmedAndPrintBlockingNotice(t *test
 	})
 }
 
+func TestStopAndDownLastRestoreFullHostStateAndKeepFailClosedArmed(t *testing.T) {
+	enforcingStatus := vpncore.FailClosedStatus{Enabled: true, Enforcing: true, PFEnabled: true, AnchorLoaded: true, TokenHeld: true, LiveChecked: true}
+	wantWarning := "fail_closed guard remains ACTIVE (blocking codex while tunnel is down); run 'wave-tun failclosed off' if you want direct access"
+
+	for _, tc := range []struct {
+		name        string
+		args        []string
+		stackMode   bool
+		resultState stack.State
+		restoreErr  error
+		wantRestore int
+		wantExit    int
+	}{
+		{name: "stack_stop_restores_host_state", args: []string{"stop"}, stackMode: true, resultState: stack.StateIdle, wantRestore: 1, wantExit: 0},
+		{name: "stack_down_last_restores_host_state", args: []string{"down", "egress-a/us"}, stackMode: true, resultState: stack.StateIdle, wantRestore: 1, wantExit: 0},
+		{name: "stack_down_non_last_skips_idle_restore", args: []string{"down", "corp-overlay"}, stackMode: true, resultState: stack.StateActive, wantRestore: 0, wantExit: 0},
+		{name: "legacy_stop_restores_host_state", args: []string{"stop"}, stackMode: false, wantRestore: 1, wantExit: 0},
+		{name: "stack_down_last_restore_failure_reports_error_and_keeps_guard", args: []string{"down", "egress-a/us"}, stackMode: true, resultState: stack.StateIdle, restoreErr: errors.New("networksetup unavailable"), wantRestore: 1, wantExit: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfgPath string
+			if tc.stackMode {
+				cfgPath, _ = stackCLIConfig(t)
+			} else {
+				cfgPath = writeFailClosedConfig(t, `{"enabled":true}`)
+			}
+			f := &fcFakes{statusOut: enforcingStatus}
+			withFailClosedFakes(t, f, []ifaceInfo{{"en0", true}}, nil)
+
+			prevReady, prevCoord, prevStopWD, prevStop := failClosedHelperReadyCLI, newStackCoordinatorCLI, stopWatchdogFunc, stopCurrentSessionFunc
+			prevAvail, prevRestore := vpncoreAvailableCLI, vpncoreRestoreIdleHostStateCLI
+			t.Cleanup(func() {
+				failClosedHelperReadyCLI, newStackCoordinatorCLI, stopWatchdogFunc, stopCurrentSessionFunc = prevReady, prevCoord, prevStopWD, prevStop
+				vpncoreAvailableCLI, vpncoreRestoreIdleHostStateCLI = prevAvail, prevRestore
+			})
+			failClosedHelperReadyCLI = func() bool { return true }
+			stopWatchdogFunc = func(config.ProjectConfig) (bool, error) { return false, nil }
+			stopCurrentSessionFunc = func(string, config.PrivilegedLaunchConfig, bool, time.Duration) (*session.CurrentSession, string, error) {
+				return nil, "none", nil
+			}
+			vpncoreAvailableCLI = func() bool { return true }
+			restores := 0
+			vpncoreRestoreIdleHostStateCLI = func(vpncore.ServiceConfig) error {
+				restores++
+				return tc.restoreErr
+			}
+			if tc.stackMode {
+				newStackCoordinatorCLI = func(*App, config.ProjectConfig, string, bool) (stackController, error) {
+					return &stubStackController{
+						stopFn: func(context.Context, stack.DownOptions) (stack.StackReport, error) {
+							return stack.StackReport{Verdict: stack.VerdictClose, State: tc.resultState}, nil
+						},
+						downFn: func(context.Context, string, stack.DownOptions) (stack.StackReport, error) {
+							return stack.StackReport{Verdict: stack.VerdictClose, State: tc.resultState}, nil
+						},
+					}, nil
+				}
+			}
+
+			argv := append(append([]string(nil), tc.args...), "--config", cfgPath)
+			var out, errb bytes.Buffer
+			if code := New(&out, &errb).Run(argv); code != tc.wantExit {
+				t.Fatalf("exit=%d, want %d; stdout=%q stderr=%q", code, tc.wantExit, out.String(), errb.String())
+			}
+			if restores != tc.wantRestore {
+				t.Fatalf("idle host-state restores = %d, want %d", restores, tc.wantRestore)
+			}
+			if f.clears != 0 {
+				t.Fatalf("fail_closed MUST stay armed on stop/down, got clears=%d", f.clears)
+			}
+			if !strings.Contains(errb.String(), wantWarning) {
+				t.Fatalf("expected 1-line fail_closed blocking warning, got stderr=%q", errb.String())
+			}
+		})
+	}
+}
+
 type stubStackController struct {
 	startFn  func(context.Context, []string, stack.StartStackOptions) (stack.StackReport, error)
 	upFn     func(context.Context, string, stack.UpOptions) (stack.StackReport, error)

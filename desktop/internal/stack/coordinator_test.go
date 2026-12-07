@@ -390,6 +390,46 @@ func TestMergeFragmentsCopiesAndSorts(t *testing.T) {
 	}
 }
 
+func TestCoordinatorOnIdleRestoreOnStopAndDownLast(t *testing.T) {
+	t.Run("down_non_last_skips_then_down_last_restores", func(t *testing.T) {
+		c, _, _, _ := testCoordinator(t)
+		restores := 0
+		c.onIdleRestore = func(context.Context) error {
+			restores++
+			return nil
+		}
+		if _, err := c.StartStack(context.Background(), []string{"corp-a/outside", "amnezia/us"}, StartStackOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		// Down overlay while egress stays active -> MUST NOT trigger idle restore.
+		rep1, err := c.Down(context.Background(), "corp-a/outside", DownOptions{})
+		if err != nil || rep1.State != StateActive || restores != 0 {
+			t.Fatalf("non-last down: state=%s err=%v restores=%d", rep1.State, err, restores)
+		}
+		// Down last remaining tunnel -> MUST trigger unified idle restore once.
+		rep2, err := c.Down(context.Background(), "amnezia/us", DownOptions{})
+		if err != nil || rep2.State != StateIdle || restores != 1 {
+			t.Fatalf("last down: state=%s err=%v restores=%d", rep2.State, err, restores)
+		}
+	})
+
+	t.Run("stop_stack_triggers_idle_restore", func(t *testing.T) {
+		c, _, _, _ := testCoordinator(t)
+		restores := 0
+		c.onIdleRestore = func(context.Context) error {
+			restores++
+			return nil
+		}
+		if _, err := c.StartStack(context.Background(), []string{"corp-a/outside", "amnezia/us"}, StartStackOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := c.StopStack(context.Background(), DownOptions{})
+		if err != nil || rep.State != StateIdle || restores != 1 {
+			t.Fatalf("stop stack: state=%s err=%v restores=%d", rep.State, err, restores)
+		}
+	})
+}
+
 func TestOpenConnectProviderUnifiedAndLegacyAliases(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(fmtBool(legacy), func(t *testing.T) {

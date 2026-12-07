@@ -24,4 +24,6 @@ func init() {
 	failClosedTunnelLookupCLI = func(context.Context, netip.AddrPort, string) ([]netip.Addr, error) {
 		return nil, errHostFailClosedCall
 	}
+	vpncoreAvailableCLI = func() bool { return false }
+	vpncoreRestoreIdleHostStateCLI = func(vpncore.ServiceConfig) error { return errHostFailClosedCall }
 }

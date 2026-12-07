@@ -347,13 +347,33 @@ func (d *serviceDaemon) openConnectActive() bool {
 	return liveProcessCheckVPNCore("openconnect")
 }
 
-func (d *serviceDaemon) reconcileOrphanedHostStateAtStart() {
+// restoreIdleHostState is the unified idempotent host-state restoration routine
+// shared by vpn-core boot recovery and post-stop/down cleanup when all tunnels
+// are stopped:
+//  1. Restore Wi-Fi DNS handoff from dns-handoff.json (guarded by 0 managed
+//     tunnel children and 0 live sing-box) and remove the journal;
+//  2. Clean all openconnect-managed /etc/resolver/* files;
+//  3. Restore AutoProxy PAC from pac-proxy-backup.tsv and remove the backup
+//     (guarded by 0 managed/live openconnect).
+//
+// It never touches fail_closed PF rules.
+func (d *serviceDaemon) restoreIdleHostState() error {
+	var dnsErr, ocErr error
 	if err := d.recoverDNSHandoff(); err != nil {
-		fmt.Fprintf(os.Stderr, "vpn core: boot dns-handoff recovery: warning: %v\n", err)
+		fmt.Fprintf(os.Stderr, "vpn core: dns-handoff recovery: warning: %v\n", err)
+		dnsErr = err
 	}
 	if !d.openConnectActive() {
-		_ = d.handleResolverCleanup() // The handler logs errors for both startup and RPC callers.
+		ocErr = errors.Join(cleanupMarkedResolvers(), d.restoreOrphanedPACBackup())
+		if ocErr != nil {
+			fmt.Fprintf(os.Stderr, "vpn core: resolver/PAC cleanup: warning: %v\n", ocErr)
+		}
 	}
+	return errors.Join(dnsErr, ocErr)
+}
+
+func (d *serviceDaemon) reconcileOrphanedHostStateAtStart() {
+	_ = d.restoreIdleHostState()
 }
 
 func hasControlChar(s string) bool {

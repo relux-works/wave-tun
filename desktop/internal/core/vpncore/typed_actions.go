@@ -453,11 +453,7 @@ func runTypedCommandSplit(name string, args []string, stdin string) ([]byte, []b
 }
 
 func (d *serviceDaemon) handleResolverCleanup() error {
-	err := errors.Join(cleanupMarkedResolvers(), d.restoreOrphanedPACBackup())
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "vpn core: resolver/PAC cleanup: warning: %v\n", err)
-	}
-	return err
+	return d.restoreIdleHostState()
 }
 
 func cleanupMarkedResolvers() error {

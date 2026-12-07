@@ -704,10 +704,40 @@ func (a *App) runStop(args []string) int {
 	if !stoppedAny {
 		fmt.Fprintln(a.stdout, "no current session file found")
 	}
+	allStopped := selectionOptions.Server == "" || !anyOtherLegacySessionActive(*configPath, selectionOptions.Server)
+	if allStopped {
+		if err := restoreIdleHostStateCLI(context.Background()); err != nil {
+			fmt.Fprintf(a.stderr, "stop failed: restore host network state: %v\n", err)
+			if loadedCfgErr == nil {
+				a.warnIfFailClosedBlocking(loadedCfg)
+			}
+			return 1
+		}
+	}
 	if loadedCfgErr == nil {
 		a.warnIfFailClosedBlocking(loadedCfg)
 	}
 	return 0
+}
+
+func anyOtherLegacySessionActive(configPath, stoppedServer string) bool {
+	allTargets, err := sessionTargetsForConfig(configPath, "")
+	if err != nil {
+		return false
+	}
+	for _, target := range allTargets {
+		if target.label == stoppedServer {
+			continue
+		}
+		current, err := session.LoadCurrent(target.cacheDir)
+		if err != nil || current.PID <= 0 {
+			continue
+		}
+		if alive, _, err := session.SessionAlive(current); err == nil && alive {
+			return true
+		}
+	}
+	return false
 }
 
 type awgStartRetryContext struct {

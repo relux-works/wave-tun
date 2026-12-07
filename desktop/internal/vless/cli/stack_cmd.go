@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnect"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 	"github.com/relux-works/wave-tun/desktop/internal/stack"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
@@ -33,6 +34,19 @@ type stackController interface {
 
 var newStackCoordinatorCLI = func(a *App, cfg config.ProjectConfig, path string, refresh bool) (stackController, error) {
 	return a.buildStackCoordinator(cfg, path, refresh)
+}
+
+var (
+	vpncoreAvailableCLI            = func() bool { return vpncore.Available(vpncore.DefaultServiceConfig()) }
+	vpncoreRestoreIdleHostStateCLI = vpncore.RestoreIdleHostState
+	restoreIdleHostStateCLI        = defaultRestoreIdleHostStateCLI
+)
+
+func defaultRestoreIdleHostStateCLI(context.Context) error {
+	if !vpncoreAvailableCLI() {
+		return nil
+	}
+	return vpncoreRestoreIdleHostStateCLI(vpncore.DefaultServiceConfig())
 }
 
 func isOpenConnectServerCLI(s config.ServerConfig) bool { return stack.IsOpenConnectServer(s) }
@@ -484,6 +498,11 @@ func (a *App) runStackMember(command string, args []string) int {
 	if err == nil && !anyMemberAutoReconnect(cfg, report.Members) {
 		_, _ = stopWatchdogFunc(cfg)
 	}
+	if err == nil && report.State == stack.StateIdle {
+		if rerr := restoreIdleHostStateCLI(ctx); rerr != nil {
+			err = fmt.Errorf("restore host network state: %w", rerr)
+		}
+	}
 	code := a.printStackResult(command, report, err)
 	a.warnIfFailClosedBlocking(cfg)
 	return code
@@ -594,6 +613,13 @@ func (a *App) maybeStackStop(path, server string, args []string, force bool, tim
 		// Retain the legacy cache scan for sessions lacking a stack record.
 		if _, err := stopConfiguredSessions(path, force, timeout); err != nil {
 			code := a.printStackResult("stop", report, err)
+			a.warnIfFailClosedBlocking(cfg)
+			return true, code
+		}
+	}
+	if report.State == stack.StateIdle {
+		if err := restoreIdleHostStateCLI(ctx); err != nil {
+			code := a.printStackResult("stop", report, fmt.Errorf("restore host network state: %w", err))
 			a.warnIfFailClosedBlocking(cfg)
 			return true, code
 		}

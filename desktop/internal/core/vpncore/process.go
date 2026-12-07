@@ -89,6 +89,13 @@ func CleanupResolvers(cfg ServiceConfig) error {
 	return err
 }
 
+// RestoreIdleHostState runs vpn-core's unified idempotent host-state restoration
+// (DNS handoff journal, AutoProxy PAC backup, and managed /etc/resolver/* files)
+// without modifying fail-closed PF enforcement.
+func RestoreIdleHostState(cfg ServiceConfig) error {
+	return CleanupResolvers(cfg)
+}
+
 // ApplyFailClosed asks the helper to enforce the fail-closed anchor.
 func ApplyFailClosed(cfg ServiceConfig, interfaces, table []string) error {
 	_, err := callPrimitiveOrLegacy(cfg, Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "apply", FailClosed: &FailClosedRequest{Interfaces: append([]string(nil), interfaces...), Table: append([]string(nil), table...)}}}, Request{Action: "failclosed.apply", FailClosed: &FailClosedRequest{
