@@ -117,9 +117,13 @@ func ParseVLESSURI(raw string) (model.Profile, error) {
 		Host:        parsed.Hostname(),
 		Port:        port,
 		Security:    queryValues.Get("security"),
-		Network:     firstNonEmpty(queryValues.Get("type"), queryValues.Get("network"), "tcp"),
+		Network:     strings.ToLower(strings.TrimSpace(firstNonEmpty(queryValues.Get("type"), queryValues.Get("network"), "tcp"))),
 		ServiceName: firstNonEmpty(queryValues.Get("serviceName"), queryValues.Get("service_name")),
 		Authority:   queryValues.Get("authority"),
+		XHTTPHost:   queryValues.Get("host"),
+		XHTTPPath:   queryValues.Get("path"),
+		XHTTPMode:   queryValues.Get("mode"),
+		XHTTPExtra:  queryValues.Get("extra"),
 		SNI:         firstNonEmpty(queryValues.Get("sni"), queryValues.Get("serverName")),
 		Fingerprint: firstNonEmpty(queryValues.Get("fp"), queryValues.Get("fingerprint")),
 		PublicKey:   firstNonEmpty(queryValues.Get("pbk"), queryValues.Get("publicKey")),
@@ -135,6 +139,11 @@ func ParseVLESSURI(raw string) (model.Profile, error) {
 	}
 	if profile.UUID == "" {
 		return model.Profile{}, errors.New("missing uuid in vless uri")
+	}
+	if profile.Network == "xhttp" && strings.TrimSpace(profile.XHTTPExtra) != "" {
+		if _, err := model.ParseXHTTPExtra(profile.XHTTPExtra); err != nil {
+			return model.Profile{}, fmt.Errorf("invalid xhttp extra in vless uri: %w", err)
+		}
 	}
 
 	return profile, nil

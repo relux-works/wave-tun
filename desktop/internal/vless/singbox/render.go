@@ -60,6 +60,7 @@ func RenderXrayFrontendWithOptions(cfg config.ProjectConfig, profile model.Profi
 	return renderWithProxyOutbound(cfg, profile, options, proxyRenderBackend{
 		Outbound:           proxyOutbound,
 		DirectProcessNames: cfg.XrayProcessNames(),
+		DirectDNSDomains:   upstreamDirectDNSDomains(profile),
 	})
 }
 
@@ -77,6 +78,7 @@ type proxyRenderBackend struct {
 	Outbound              map[string]any
 	UpstreamRouteExcludes []string
 	DirectProcessNames    []string
+	DirectDNSDomains      []string
 	AWG                   bool
 }
 
@@ -198,6 +200,13 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 		dnsServers = append(dnsServers, dnsOverlayServer)
 	}
 	dnsRules := []any{}
+	if mode == config.RenderModeTun && len(backend.DirectDNSDomains) > 0 {
+		dnsRules = append(dnsRules, map[string]any{
+			"domain": backend.DirectDNSDomains,
+			"action": "route",
+			"server": "dns-direct",
+		})
+	}
 	if useBypassExcludeDNSRules {
 		dnsRules = append(dnsRules, map[string]any{
 			"rule_set": []string{"proxy-exceptions"},
@@ -513,6 +522,17 @@ func upstreamHostNeedsDirectDNS(profile model.Profile) bool {
 	return err != nil
 }
 
+func upstreamDirectDNSDomains(profile model.Profile) []string {
+	if !upstreamHostNeedsDirectDNS(profile) {
+		return nil
+	}
+	host := strings.ToLower(strings.Trim(strings.TrimSpace(profile.Host), "."))
+	if host == "" {
+		return nil
+	}
+	return []string{host}
+}
+
 func baseRouteRules(cfg config.ProjectConfig, mode string) []any {
 	rules := []any{
 		map[string]any{
@@ -799,7 +819,7 @@ func configNormalStrings(values []string) []string {
 }
 
 func buildTransport(profile model.Profile) (map[string]any, error) {
-	switch profile.Network {
+	switch strings.ToLower(strings.TrimSpace(profile.Network)) {
 	case "", "tcp":
 		return nil, nil
 	case "grpc":
@@ -810,6 +830,8 @@ func buildTransport(profile model.Profile) (map[string]any, error) {
 			transport["service_name"] = profile.ServiceName
 		}
 		return transport, nil
+	case "xhttp":
+		return nil, fmt.Errorf("transport %q is not supported by %s engine; set engine.type=%q", "xhttp", config.EngineSingbox, config.EngineXray)
 	default:
 		return nil, fmt.Errorf("unsupported network type %q", profile.Network)
 	}

@@ -35,7 +35,14 @@ func renderedDomainTarget(root map[string]any, section, domain string) string {
 	for _, raw := range root[section].(map[string]any)["rules"].([]any) {
 		rule := raw.(map[string]any)
 		matched := false
-		if _, ok := rule["domain_suffix"]; ok {
+		if domains, ok := rule["domain"].([]any); ok {
+			for _, rawDomain := range domains {
+				if strings.EqualFold(rawDomain.(string), domain) {
+					matched = true
+					break
+				}
+			}
+		} else if _, ok := rule["domain_suffix"]; ok {
 			matched = matches(rule)
 		} else if names, ok := rule["rule_set"].([]any); ok {
 			for _, name := range names {
@@ -1273,5 +1280,67 @@ func TestRenderAWGFrontendLoopProtection(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRenderRefusesXHTTPForSingboxEngineFailClosed(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	for _, network := range []string{"xhttp", "XHTTP"} {
+		_, err := Render(cfg, model.Profile{
+			UUID:     "11111111-1111-1111-1111-111111111111",
+			Host:     "203.0.113.77",
+			Port:     443,
+			Network:  network,
+			Security: "reality",
+		})
+		if err == nil {
+			t.Fatalf("Render(network=%q) = nil error, want fail-closed refusal", network)
+		}
+		if !strings.Contains(err.Error(), `engine.type="xray"`) {
+			t.Fatalf("Render(network=%q) error = %q, want guidance pointing to engine.type=\"xray\"", network, err.Error())
+		}
+	}
+}
+
+func TestRenderXrayFrontendRoutesDomainUpstreamDNSDirect(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.Engine = &config.EngineConfig{
+		Type: config.EngineXray,
+		Xray: &config.XrayEngineConfig{
+			SocksListen:  "127.0.0.1",
+			SocksPort:    21808,
+			ProcessNames: []string{"xray"},
+		},
+	}
+	profile := model.Profile{
+		ID:       "xhttp-domain",
+		UUID:     "11111111-1111-1111-1111-111111111111",
+		Host:     "vpn.example.com",
+		Port:     443,
+		Network:  "xhttp",
+		Security: "reality",
+	}
+
+	root := renderRoot(t, RenderXrayFrontendWithOptions, cfg, profile, RenderOptions{})
+	assertDirectDNSIsLoopFree(t, root)
+
+	dnsRules := root["dns"].(map[string]any)["rules"].([]any)
+	first := dnsRules[0].(map[string]any)
+	if got, want := first["server"], "dns-direct"; got != want {
+		t.Fatalf("dns.rules[0].server = %#v, want %q", got, want)
+	}
+	domains, ok := first["domain"].([]any)
+	if !ok || !slices.Equal(domains, []any{"vpn.example.com"}) {
+		t.Fatalf("dns.rules[0].domain = %#v, want [vpn.example.com]", first["domain"])
+	}
+	if got, want := renderedDomainTarget(root, "dns", "vpn.example.com"), "dns-direct"; got != want {
+		t.Fatalf("renderedDomainTarget(vpn.example.com) = %q, want %q", got, want)
+	}
+	if got, want := renderedDomainTarget(root, "dns", "other.example.com"), "dns-proxy"; got != want {
+		t.Fatalf("renderedDomainTarget(other.example.com) = %q, want %q", got, want)
 	}
 }

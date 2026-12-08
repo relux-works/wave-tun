@@ -782,6 +782,16 @@ func (c ProjectConfig) validateProfileMatches() error {
 			if err := validateTransportValue(path+".match.transport", match.Transport); err != nil {
 				return err
 			}
+			if normalizeTransport(match.Transport) == "xhttp" {
+				mergedEngine := mergeEngineConfig(mergeEngineConfig(c.Engine, server.Engine), profile.Engine)
+				engineType := EngineSingbox
+				if mergedEngine != nil && strings.TrimSpace(mergedEngine.Type) != "" {
+					engineType = normalizeEngineType(mergedEngine.Type)
+				}
+				if engineType == EngineSingbox {
+					return fmt.Errorf("%s.match.transport %q is not supported by %s engine; set engine.type=%q", path, "xhttp", EngineSingbox, EngineXray)
+				}
+			}
 			switch strings.ToLower(strings.TrimSpace(profile.Pick)) {
 			case "", "only", "first", "probe":
 			default:
@@ -854,10 +864,10 @@ func (c ProjectConfig) validateConfiguredTransports() error {
 
 func validateTransportValue(path, value string) error {
 	switch normalizeTransport(value) {
-	case "", "tcp", "grpc":
+	case "", "tcp", "grpc", "xhttp":
 		return nil
 	default:
-		return fmt.Errorf("%s must be one of: tcp, grpc", path)
+		return fmt.Errorf("%s must be one of: tcp, grpc, xhttp", path)
 	}
 }
 
@@ -945,6 +955,9 @@ func (c ProjectConfig) validateFlat() error {
 	}
 	if err := validateAWGEngineConfig(c.EngineConfig().AWG); err != nil {
 		return err
+	}
+	if normalizeTransport(c.DefaultProfileTransport()) == "xhttp" && c.EngineType() == EngineSingbox {
+		return fmt.Errorf("transport %q is not supported by %s engine; set engine.type=%q", "xhttp", EngineSingbox, EngineXray)
 	}
 	if c.EngineType() == EngineXray && c.XraySocksPort() <= 0 {
 		return errors.New("engine.xray.socks_port must be positive")

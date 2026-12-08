@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -559,5 +560,72 @@ func TestParseProfilesSkipsUnsupportedSchemes(t *testing.T) {
 	}
 	if _, err := ParseProfiles("vless://nouser.example.com:443#bad\n"); err == nil {
 		t.Fatal("ParseProfiles(malformed vless) = nil error, want error")
+	}
+}
+
+func TestParseVLESSURIXHTTPParamsAndSelection(t *testing.T) {
+	t.Parallel()
+
+	extraJSON := `{"headers":{"accept-encoding":"gzip, deflate, br","cache-control":"no-cache"},"mode":"auto","xPaddingBytes":"100-1000"}`
+	raw := "vless://11111111-1111-1111-1111-111111111111@203.0.113.77:443?type=xhttp&security=reality&sni=example.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=0123456789abcdef&spx=%2F&host=cdn.example.com&path=%2Fxhttp-api&mode=auto&extra=" + url.QueryEscape(extraJSON) + "#xhttp-node"
+
+	profile, err := ParseVLESSURI(raw)
+	if err != nil {
+		t.Fatalf("ParseVLESSURI(xhttp) error = %v", err)
+	}
+	if got, want := profile.Network, "xhttp"; got != want {
+		t.Fatalf("Network = %q, want %q", got, want)
+	}
+	if got, want := profile.XHTTPHost, "cdn.example.com"; got != want {
+		t.Fatalf("XHTTPHost = %q, want %q", got, want)
+	}
+	if got, want := profile.XHTTPPath, "/xhttp-api"; got != want {
+		t.Fatalf("XHTTPPath = %q, want %q", got, want)
+	}
+	if got, want := profile.XHTTPMode, "auto"; got != want {
+		t.Fatalf("XHTTPMode = %q, want %q", got, want)
+	}
+	if got, want := profile.XHTTPExtra, extraJSON; got != want {
+		t.Fatalf("XHTTPExtra = %q, want %q", got, want)
+	}
+	if got, want := profile.Query["host"], "cdn.example.com"; got != want {
+		t.Fatalf("Query[host] = %q, want %q", got, want)
+	}
+	if got, want := profile.Query["extra"], extraJSON; got != want {
+		t.Fatalf("Query[extra] = %q, want %q", got, want)
+	}
+
+	selected, err := SelectProfileWithOptions([]model.Profile{
+		{ID: "tcp", Host: "203.0.113.10", Port: 443, Network: "tcp"},
+		profile,
+	}, SelectOptions{Transport: "xhttp"})
+	if err != nil {
+		t.Fatalf("SelectProfileWithOptions(xhttp) error = %v", err)
+	}
+	if got, want := selected.ID, profile.ID; got != want {
+		t.Fatalf("selected.ID = %q, want %q", got, want)
+	}
+}
+
+func TestParseVLESSURIXHTTPRejectsMalformedExtraJSON(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		extra string
+	}{
+		{"syntax_error", `{"mode":"auto"`},
+		{"array_not_object", `["auto"]`},
+		{"string_not_object", `"auto"`},
+		{"null_not_object", `null`},
+		{"trailing_tokens", `{"mode":"auto"}{"extra":1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw := "vless://11111111-1111-1111-1111-111111111111@203.0.113.77:443?type=xhttp&security=reality&path=%2Fapi&extra=" + url.QueryEscape(tc.extra) + "#bad-xhttp"
+			if _, err := ParseVLESSURI(raw); err == nil {
+				t.Fatalf("ParseVLESSURI(extra=%s) = nil error, want fail-closed error", tc.extra)
+			}
+		})
 	}
 }

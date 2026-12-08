@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
@@ -85,13 +86,14 @@ func Write(path string, data []byte) error {
 }
 
 func buildStreamSettings(profile model.Profile) (map[string]any, error) {
+	networkName := normalizedNetwork(profile.Network)
 	network, err := buildNetworkSettings(profile)
 	if err != nil {
 		return nil, err
 	}
 
 	streamSettings := map[string]any{
-		"network": firstNonEmpty(profile.Network, "tcp"),
+		"network": networkName,
 	}
 	if network != nil {
 		for key, value := range network {
@@ -99,7 +101,7 @@ func buildStreamSettings(profile model.Profile) (map[string]any, error) {
 		}
 	}
 
-	switch profile.Security {
+	switch strings.ToLower(strings.TrimSpace(profile.Security)) {
 	case "", "none":
 	case "tls":
 		streamSettings["security"] = "tls"
@@ -138,8 +140,8 @@ func buildStreamSettings(profile model.Profile) (map[string]any, error) {
 }
 
 func buildNetworkSettings(profile model.Profile) (map[string]any, error) {
-	switch profile.Network {
-	case "", "tcp":
+	switch normalizedNetwork(profile.Network) {
+	case "tcp":
 		return nil, nil
 	case "grpc":
 		grpcSettings := map[string]any{}
@@ -147,9 +149,36 @@ func buildNetworkSettings(profile model.Profile) (map[string]any, error) {
 			grpcSettings["serviceName"] = profile.ServiceName
 		}
 		return map[string]any{"grpcSettings": grpcSettings}, nil
+	case "xhttp":
+		xhttpSettings := map[string]any{}
+		if host := firstNonEmpty(profile.XHTTPHost, profile.Query["host"]); host != "" {
+			xhttpSettings["host"] = host
+		}
+		if path := firstNonEmpty(profile.XHTTPPath, profile.Query["path"]); path != "" {
+			xhttpSettings["path"] = path
+		}
+		if mode := firstNonEmpty(profile.XHTTPMode, profile.Query["mode"]); mode != "" {
+			xhttpSettings["mode"] = mode
+		}
+		if rawExtra := firstNonEmpty(profile.XHTTPExtra, profile.Query["extra"]); strings.TrimSpace(rawExtra) != "" {
+			extra, err := model.ParseXHTTPExtra(rawExtra)
+			if err != nil {
+				return nil, err
+			}
+			xhttpSettings["extra"] = extra
+		}
+		return map[string]any{"xhttpSettings": xhttpSettings}, nil
 	default:
 		return nil, fmt.Errorf("unsupported network type %q", profile.Network)
 	}
+}
+
+func normalizedNetwork(raw string) string {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	if normalized == "" {
+		return "tcp"
+	}
+	return normalized
 }
 
 func firstNonEmpty(values ...string) string {

@@ -26,7 +26,7 @@ func (a *App) runStatus(args []string) int {
 	serverName := fs.String("server", "", "Configured VLESS server name")
 	profileName := fs.String("profile", "", "Configured VLESS profile alias; in legacy flat configs this remains a profile selector")
 	profileSelector := fs.String("selector", "", "Subscription profile selector by id, name, endpoint, transport, or substring")
-	transport := fs.String("transport", "", "Subscription profile transport: tcp or grpc")
+	transport := fs.String("transport", "", "Subscription profile transport: tcp, grpc, or xhttp")
 	refresh := fs.Bool("refresh", false, "Fetch subscription before reading status")
 	if err := fs.Parse(args); err != nil {
 		return 2

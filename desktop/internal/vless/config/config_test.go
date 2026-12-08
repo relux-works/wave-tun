@@ -867,7 +867,7 @@ func TestLoadRejectsUnknownProfileTransport(t *testing.T) {
 	if err == nil {
 		t.Fatal("Load() error = nil, want transport validation error")
 	}
-	if !strings.Contains(err.Error(), "servers.dance.profiles.default.transport must be one of: tcp, grpc") {
+	if !strings.Contains(err.Error(), "servers.dance.profiles.default.transport must be one of: tcp, grpc, xhttp") {
 		t.Fatalf("Load() error = %q, want transport validation", err)
 	}
 }
@@ -1495,4 +1495,80 @@ func TestConfiguredStackDoesNotRequireCurrentSelection(t *testing.T) {
 	if err != nil || sel.Server != "corp-a" || sel.Profile != "outside" || effective.EngineType() != EngineOpenConnect {
 		t.Fatalf("effective stack default %+v %v", sel, err)
 	}
+}
+
+func TestConfigXHTTPTransportAllowedOnXrayRefusedOnSingbox(t *testing.T) {
+	t.Parallel()
+
+	base := func(engineType, profileJSON string) string {
+		return `{
+  "current": {"server": "node", "profile": "default"},
+  "servers": {
+    "node": {
+      "source": {"mode": "direct", "url": "vless://11111111-1111-1111-1111-111111111111@203.0.113.77:443?type=xhttp#node"},
+      "cache_dir": "/tmp/vless-node",
+      "artifacts": {"singbox_config_path": "/tmp/node.json", "xray_config_path": "/tmp/xray-node.json"},
+      "engine": {"type": "` + engineType + `"},
+      "profiles": {"default": ` + profileJSON + `}
+    }
+  },
+  "network": {
+    "mode": "tun",
+    "tun": {"interface_name": "utun233", "addresses": ["172.19.0.1/30"]}
+  },
+  "dns": {
+    "proxy_resolver": {"address": "1.1.1.1", "port": 853, "tls_server_name": "cloudflare-dns.com"}
+  }
+}`
+	}
+
+	t.Run("xray_accepts_profile_and_match_xhttp", func(t *testing.T) {
+		t.Parallel()
+		for _, prof := range []string{`{"transport": "xhttp"}`, `{"match": {"transport": "xhttp"}}`} {
+			p := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(p, []byte(base(EngineXray, prof)), 0o644); err != nil {
+				t.Fatalf("WriteFile() error = %v", err)
+			}
+			if _, err := Load(p); err != nil {
+				t.Fatalf("Load(xray, %s) error = %v, want nil", prof, err)
+			}
+		}
+	})
+
+	t.Run("singbox_refuses_profile_and_match_xhttp", func(t *testing.T) {
+		t.Parallel()
+		for _, prof := range []string{`{"transport": "xhttp"}`, `{"match": {"transport": "xhttp"}}`} {
+			p := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(p, []byte(base(EngineSingbox, prof)), 0o644); err != nil {
+				t.Fatalf("WriteFile() error = %v", err)
+			}
+			_, err := Load(p)
+			if err == nil {
+				t.Fatalf("Load(sing-box, %s) = nil error, want fail-closed refusal", prof)
+			}
+			if !strings.Contains(err.Error(), `engine.type="xray"`) {
+				t.Fatalf("Load(sing-box, %s) error = %q, want guidance pointing to engine.type=\"xray\"", prof, err.Error())
+			}
+		}
+	})
+
+	t.Run("singbox_refuses_cli_override_xhttp", func(t *testing.T) {
+		t.Parallel()
+		p := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(p, []byte(base(EngineSingbox, `{}`)), 0o644); err != nil {
+			t.Fatalf("WriteFile() error = %v", err)
+		}
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		effective, _, err := cfg.Effective(SelectionOptions{Server: "node", Transport: "xhttp"})
+		if err != nil {
+			t.Fatalf("Effective() error = %v", err)
+		}
+		err = effective.Validate()
+		if err == nil || !strings.Contains(err.Error(), `engine.type="xray"`) {
+			t.Fatalf("effective.Validate() error = %v, want sing-box xhttp refusal pointing to engine.type=\"xray\"", err)
+		}
+	})
 }
