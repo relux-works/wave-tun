@@ -25,7 +25,7 @@ Current scope:
 
 This repo also keeps live notes from previous VPN investigations:
 
-- `v2raytun-dancevpn-routing.md`
+- `v2raytun-routing.md`
 - `corp-vpn-wifi-bypass.md`
 
 Release notes and migration guidance live in [`RELEASE_NOTES.md`](RELEASE_NOTES.md).
@@ -92,7 +92,7 @@ wave-tun trace example.com
 wave-tun refresh dance
 wave-tun list dance
 wave-tun setup --source-url "vless://..."
-wave-tun set-current fortinetz de
+wave-tun set-current provider-b de
 wave-tun start
 wave-tun up amnezia/us
 wave-tun down amnezia/us
@@ -154,9 +154,9 @@ Generated artifacts:
 | `vpn-core` | Privileged typed-action backend for tunnel startup, DNS changes, resolver cleanup, and packet capture; also includes read-only user-space interface auditing and a VLESS subscription metadata probe | `DIGEST="$(vpn-core install-digest)" && vpn-core install --expect-sha256 "$DIGEST"`, `vpn-core status`, `vpn-core interfaces --json`, `vpn-core inspect-vless-url --insecure <url>` | Root-owned helper and pinned tools under `/Library/PrivilegedHelperTools/works.relux.vpn-core/`, root-only runtime inputs under `/private/var/run/works.relux.vpn-core/`, redacted request-health state, client-owned logs, and interface audit output on stdout |
 | `sing-box` | VLESS/Reality client runtime and config validation | `sing-box check -c <config.json>` | Runtime logs in session cache or `.temp/` |
 | `xray` | Optional VLESS engine sidecar for profiles that require Xray-only VLESS fields such as `encryption=mlkem...` | `xray run -c <xray-config.json>` through `vless-tun start` when `engine.type=xray` | Sidecar config and sidecar logs under the selected `vless-tun` cache/artifact paths |
-| `Docker` / `Colima` | Linux container labs and controlled SNI-gate experiments | `artifacts/fortinetz-cascade-whitelist/lab/run-macmini-sni-lab.sh nl` | `.temp/fortinetz-cascade/sni-lab-remote/`; remote scratch under `/Users/administrator/.cache/multi-tun/fortinetz-sni-lab` |
+| `Docker` / `Colima` | Linux container labs and controlled SNI-gate experiments | `lab/singbox-tun` | `/tmp/wave-tun-lab/` |
 | `lab/singbox-tun` | Isolated A/B of sing-box TUN stacks: long TLS streams with byte verification under connection churn, no VPN node or keys | see `lab/singbox-tun/README.md` (Colima profile `multi-tun`, `labclient --streams 8 --churn 32`) | `lab/singbox-tun/.runtime/out/` (ignored) |
-| `ssh` / `rsync` | Remote Mac mini lab orchestration without disturbing the local tunnel | `ssh relux-works-dedicated-macmini ...`, used by the lab runner | `.temp/fortinetz-cascade/remote-*.log` |
+| `ssh` / `rsync` | Remote build/test host orchestration without disturbing the local tunnel | `ssh build-host ...` | `/tmp/wave-tun-remote-*.log` |
 | `go` / `gofmt` | Desktop CLI builds, formatting, vet and tests | `cd desktop && gofmt -l .`, `go build ./...`, `go vet ./...`, `go test ./... -count=1`, `go test -race ./internal/core/vpncore/ ./internal/core/vpncorecli/` (Go commands from `desktop/`) | local binaries; captured validation and mutation logs in task-scoped `.temp/` |
 | `xcodebuild` / `swift` | Apple helper builds and tests when needed | run through `./scripts/setup.sh` or targeted Swift build commands | build products under project and toolchain output paths |
 | `adb` / Gradle | Android smoke and instrumentation tests | `./scripts/android/run-device-smoke.sh --serial <serial>` | Android build outputs and smoke logs under script-defined paths |
@@ -169,9 +169,9 @@ wave-tun init
 wave-tun config guide --with-status
 wave-tun refresh dance
 wave-tun list dance
-wave-tun set-current fortinetz de
+wave-tun set-current provider-b de
 wave-tun start dance
-wave-tun start fortinetz nl
+wave-tun start provider-b nl
 wave-tun reconnect dance
 wave-tun status dance
 wave-tun doctor
@@ -198,7 +198,7 @@ Bootstrap a concrete profile in one command:
 ```bash
 ssh-proxy setup \
   --server dedicated \
-  --host relux-works-dedicated-macmini \
+  --host build-host.example \
   --listen-address 127.0.0.1 \
   --socks-port 1080 \
   --force
@@ -235,7 +235,7 @@ openconnect-tun helper status
 openconnect-tun helper status
 openconnect-tun profiles
 openconnect-tun inspect-profiles
-openconnect-tun inspect-profiles --dir ~/Downloads/cisco-anyconnect-profiles/profiles
+openconnect-tun inspect-profiles --dir /path/to/vpn-profiles
 openconnect-tun setup --vpn-name 'Corp VPN'
 openconnect-tun set-current work work-outside
 openconnect-tun start region-a region-a-outside --mode full --dry-run
@@ -491,7 +491,7 @@ Updates `current.server` and `current.profile` in the active WaveTun config (`~/
 ```bash
 wave-tun set-current dance
 wave-tun set-current freedom
-wave-tun set-current fortinetz de
+wave-tun set-current provider-b de
 wave-tun set-current phantombot/us
 ```
 
@@ -515,7 +515,7 @@ Shows the cached profiles in a compact form. Use `--refresh` if you want it to p
 
 ### `wave-tun start`
 
-Refreshes the selected provider subscription cache before rendering, including explicit profile aliases such as `fortinetz nl`, so provider-side endpoint, SNI, fingerprint, and profile changes are picked up at start time. If the fetch fails transiently (network error, HTTP 5xx or 429), `start` and `reconnect` continue from the last cached snapshot and print a warning; a refused (4xx) or unparsable subscription stays a hard error. `--refresh=false` forces the cached snapshot without trying the network (it still fetches once when no cache exists).
+Refreshes the selected provider subscription cache before rendering, including explicit profile aliases such as `provider-b nl`, so provider-side endpoint, SNI, fingerprint, and profile changes are picked up at start time. If the fetch fails transiently (network error, HTTP 5xx or 429), `start` and `reconnect` continue from the last cached snapshot and print a warning; a refused (4xx) or unparsable subscription stays a hard error. `--refresh=false` forces the cached snapshot without trying the network (it still fetches once when no cache exists).
 
 Stable aliases may match refreshed provider entries by country/name/transport instead of pinning a rotating provider name or content-hash id. For example, this alias follows the current US endpoint and probes all matching candidates in parallel with one two-second TCP budget:
 
@@ -542,8 +542,8 @@ Short provider starts work through positional selection overrides:
 
 ```bash
 wave-tun start dance
-wave-tun start fortinetz nl
-wave-tun start fortinetz de
+wave-tun start provider-b nl
+wave-tun start provider-b de
 wave-tun start freedom
 ```
 
@@ -773,14 +773,14 @@ Example config:
         }
       }
     },
-    "fortinetz": {
+    "provider-b": {
       "source": {
         "mode": "proxy",
-        "url": "https://sub.fortinetz.com/sub/t/REPLACE_ME"
+        "url": "https://sub.example.com/sub/t/REPLACE_ME"
       },
-      "cache_dir": "~/.cache/vless-tun/fortinetz",
+      "cache_dir": "~/.cache/wave-tun/provider-b",
       "artifacts": {
-        "singbox_config_path": "~/.config/vless-tun/generated/sing-box_fortinetz.json"
+        "singbox_config_path": "~/.config/wave-tun/generated/sing-box_provider-b.json"
       },
       "engine": {
         "type": "sing-box"
@@ -868,7 +868,8 @@ Example config:
 
 Field reference:
 
-- `current.server`: selected configured server/source, such as `dance` or `fortinetz`
+- `current.server`: selected configured server/source, such as `provider-a` or `provider-b`
+- Pluggable OpenConnect auth drivers (`wave-tun-auth-provider/v1`): see `docs/AUTH_DRIVER_PROTOCOL.md` and `examples/auth-drivers/custom-auth-example.py`
 - `current.profile`: selected local profile alias under the selected server
 - `servers.<name>.source.mode`: `proxy` or `direct`
 - `servers.<name>.source.url`: the actual source address; in `proxy` mode this is an HTTP endpoint that resolves to one or more `vless://` entries, and in `direct` mode this is a literal `vless://...` URI

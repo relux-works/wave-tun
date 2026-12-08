@@ -287,10 +287,10 @@ func TestEvalNetworkAndContextPredicates(t *testing.T) {
 	ok, _ = expr.Eval(EvalContext{
 		Host:          "bank.example",
 		IPs:           []netip.Addr{netip.MustParseAddr("91.77.167.42")},
-		ActiveTunnels: []string{"fortinetz/tr"},
+		ActiveTunnels: []string{"provider-b/tr"},
 	})
 	if ok {
-		t.Fatal("expected fortinetz/tr NOT to match inTunnel(amnezia/us, phantombot/us)")
+		t.Fatal("expected provider-b/tr NOT to match inTunnel(amnezia/us, phantombot/us)")
 	}
 }
 
@@ -340,9 +340,9 @@ func TestCompileSingBoxTunnelPartialEvalAndKleeneDNSProjection(t *testing.T) {
 	if err != nil || !onAllowed.NeverMatch {
 		t.Fatalf("expected guard folded to NeverMatch on amnezia/us, got %+v %v", onAllowed, err)
 	}
-	onDisallowed, err := CompileSingBoxRoute(guardExpr, CompileOptions{ActiveTunnels: []string{"fortinetz/tr"}})
+	onDisallowed, err := CompileSingBoxRoute(guardExpr, CompileOptions{ActiveTunnels: []string{"provider-b/tr"}})
 	if err != nil || onDisallowed.NeverMatch || onDisallowed.AlwaysMatch {
-		t.Fatalf("expected active guard on fortinetz/tr, got %+v %v", onDisallowed, err)
+		t.Fatalf("expected active guard on provider-b/tr, got %+v %v", onDisallowed, err)
 	}
 	if !reflect.DeepEqual(onDisallowed.Rule, map[string]any{"domain_suffix": []string{"openai.com"}}) {
 		t.Fatalf("unexpected compiled rule: %+v", onDisallowed.Rule)

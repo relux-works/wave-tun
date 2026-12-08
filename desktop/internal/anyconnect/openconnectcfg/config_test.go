@@ -356,7 +356,7 @@ func TestEffectiveClientMimicryUsesServerSpecificConfig(t *testing.T) {
 					UserAgent:     "AnyConnect",
 					Version:       "4.10.08029",
 					OS:            "mac-intel",
-					LocalHostname: "Alexis-M1-Max",
+					LocalHostname: "workstation-1",
 					AuthMethods:   []string{"single-sign-on-v2", "single-sign-on-external-browser"},
 					HTTPHeaders: map[string]string{
 						"X-Support-HTTP-Auth": "true",
@@ -376,8 +376,8 @@ func TestEffectiveClientMimicryUsesServerSpecificConfig(t *testing.T) {
 	if got.OS != "mac-intel" {
 		t.Fatalf("OS = %q, want mac-intel", got.OS)
 	}
-	if got.LocalHostname != "Alexis-M1-Max" {
-		t.Fatalf("LocalHostname = %q, want Alexis-M1-Max", got.LocalHostname)
+	if got.LocalHostname != "workstation-1" {
+		t.Fatalf("LocalHostname = %q, want workstation-1", got.LocalHostname)
 	}
 	if !reflect.DeepEqual(got.AuthMethods, []string{"single-sign-on-v2", "single-sign-on-external-browser"}) {
 		t.Fatalf("AuthMethods = %#v", got.AuthMethods)

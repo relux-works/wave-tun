@@ -219,12 +219,12 @@ func TestResolverCleanupRemovesOnlyMarkedRegularFiles(t *testing.T) {
 
 func TestTCPDumpCommandValidationAndExactPositiveCommand(t *testing.T) {
 	// This proves plain and cisco-dump's pktap,all interfaces are accepted while shell-bearing interface/filter values and option injection are refused.
-	want := []string{"/usr/sbin/tcpdump", "-i", "lo0", "-s", "0", "-U", "--apple-pcapng", "-Z", "alexis", "-w", "/runtime/capture.pcap", "tcp", "and", "host", "127.0.0.1"}
-	got, err := buildTCPDumpCommand("lo0", []string{"tcp", "and", "host", "127.0.0.1"}, true, "alexis", "/runtime/capture.pcap")
+	want := []string{"/usr/sbin/tcpdump", "-i", "lo0", "-s", "0", "-U", "--apple-pcapng", "-Z", "operator", "-w", "/runtime/capture.pcap", "tcp", "and", "host", "127.0.0.1"}
+	got, err := buildTCPDumpCommand("lo0", []string{"tcp", "and", "host", "127.0.0.1"}, true, "operator", "/runtime/capture.pcap")
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("command=%v error=%v want=%v", got, err, want)
 	}
-	if _, err := buildTCPDumpCommand("pktap,all", []string{"tcp"}, true, "alexis", "/runtime/capture.pcap"); err != nil {
+	if _, err := buildTCPDumpCommand("pktap,all", []string{"tcp"}, true, "operator", "/runtime/capture.pcap"); err != nil {
 		t.Fatalf("cisco-dump default interface rejected: %v", err)
 	}
 	for _, tc := range []struct {

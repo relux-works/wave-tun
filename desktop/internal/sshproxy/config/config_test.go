@@ -12,7 +12,7 @@ func TestSetupLoadResolveAndBuildSSHCommand(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	_, writtenPath, err := Setup(path, SetupOptions{
 		ServerName: "dedicated",
-		Host:       "relux-works-dedicated-macmini",
+		Host:       "build-host",
 		SocksPort:  1081,
 	}, false)
 	if err != nil {
@@ -41,7 +41,7 @@ func TestSetupLoadResolveAndBuildSSHCommand(t *testing.T) {
 		"-o", "ConnectTimeout=15",
 		"-o", "BatchMode=yes",
 		"-o", "LogLevel=ERROR",
-		"relux-works-dedicated-macmini",
+		"build-host",
 	}
 	if got := server.SSHArgs(); !reflect.DeepEqual(got, wantArgs) {
 		t.Fatalf("SSHArgs() = %q, want %q", got, wantArgs)

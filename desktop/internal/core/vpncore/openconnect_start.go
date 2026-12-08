@@ -19,6 +19,7 @@ type OpenConnectStartRequest struct {
 	ScriptPath    string `json:"script_path"`
 	PIDFilePath   string `json:"pid_file_path,omitempty"`
 	Cookie        string `json:"cookie"`
+	ServerCert    string `json:"server_cert,omitempty"`
 	UserAgent     string `json:"user_agent,omitempty"`
 	OS            string `json:"os,omitempty"`
 	VersionString string `json:"version_string,omitempty"`
@@ -97,8 +98,15 @@ func validateOpenConnectStart(req OpenConnectStartRequest, uid int) error {
 	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" || strings.Contains(req.ServerURL, "#") || parsed.Opaque != "" {
 		return errors.New("openconnect requires an HTTPS server URL without userinfo or fragment")
 	}
-	if req.Protocol != "" && req.Protocol != "anyconnect" {
+	switch req.Protocol {
+	case "", "anyconnect", "gp", "pulse", "nc", "fortinet", "f5", "array":
+	default:
 		return errors.New("unsupported openconnect protocol")
+	}
+	if req.ServerCert != "" {
+		if len(req.ServerCert) > 256 || strings.HasPrefix(req.ServerCert, "-") || strings.IndexFunc(req.ServerCert, func(r rune) bool { return r <= 32 || r > 126 }) >= 0 {
+			return errors.New("openconnect server_cert contains invalid characters")
+		}
 	}
 	if req.Cookie == "" || len(req.Cookie) > 16*1024 || strings.ContainsAny(req.Cookie, "\r\n\x00") {
 		return errors.New("openconnect cookie is empty, oversized, or contains forbidden delimiters")
@@ -158,9 +166,16 @@ func validateOpenConnectExecutable(path string, owner uint32, executable bool) e
 }
 
 func openConnectArgs(req OpenConnectStartRequest) []string {
-	args := []string{"--cookie-on-stdin", "--protocol=anyconnect"}
+	protocol := req.Protocol
+	if protocol == "" {
+		protocol = "anyconnect"
+	}
+	args := []string{"--cookie-on-stdin", "--protocol=" + protocol}
 	if req.PIDFilePath != "" {
 		args = append(args, "--pid-file="+req.PIDFilePath)
+	}
+	if req.ServerCert != "" {
+		args = append(args, "--servercert", req.ServerCert)
 	}
 	for _, option := range []struct{ flag, value string }{{"--useragent", req.UserAgent}, {"--os", req.OS}, {"--version-string", req.VersionString}, {"--local-hostname", req.LocalHostname}} {
 		if option.value != "" {

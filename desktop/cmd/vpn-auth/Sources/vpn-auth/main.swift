@@ -2,16 +2,102 @@ import AppKit
 import WebKit
 import Foundation
 
-// MARK: - CLI argument parsing
+let authDriverProtocolV1 = "wave-tun-auth-provider/v1"
+let maxProtocolPayloadBytes = 256 * 1024
 
-struct CLIArgs {
+// MARK: - Protocol v1 & Selector Configuration
+
+struct SelectorConfig {
+    let username: [String]
+    let password: [String]
+    let otp: [String]
+    let submit: [String]
+
+    static let defaultUsername = [
+        "#username",
+        "input[name=\"username\"]",
+        "input[type=\"email\"]",
+        "input[autocomplete=\"username\"]",
+    ]
+    static let defaultPassword = [
+        "#password",
+        "input[name=\"password\"]",
+        "input[type=\"password\"]",
+        "input[autocomplete=\"current-password\"]",
+    ]
+    static let defaultOTP = [
+        "input[name=\"otp\"]",
+        "input[name=\"totp\"]",
+        "input[id=\"otp\"]",
+        "input[autocomplete=\"one-time-code\"]",
+        "input[type=\"tel\"]",
+        "input[type=\"number\"]",
+    ]
+    static let defaultSubmit = [
+        "button[type=\"submit\"]",
+        "input[type=\"submit\"]",
+        "button[name=\"login\"]",
+        ".button",
+    ]
+
+    static let defaults = SelectorConfig(
+        username: defaultUsername,
+        password: defaultPassword,
+        otp: defaultOTP,
+        submit: defaultSubmit
+    )
+
+    static func fromDriverConfig(_ driverConfig: [String: Any]?) -> SelectorConfig {
+        guard let raw = driverConfig?["selectors"] as? [String: Any] else {
+            return .defaults
+        }
+        func merge(_ key: String, defaults: [String]) -> [String] {
+            var custom: [String] = []
+            if let s = raw[key] as? String {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { custom.append(t) }
+            } else if let arr = raw[key] as? [Any] {
+                for item in arr {
+                    if let s = item as? String {
+                        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty { custom.append(t) }
+                    }
+                }
+            }
+            return custom + defaults
+        }
+        return SelectorConfig(
+            username: merge("username", defaults: defaultUsername),
+            password: merge("password", defaults: defaultPassword),
+            otp: merge("otp", defaults: defaultOTP),
+            submit: merge("submit", defaults: defaultSubmit)
+        )
+    }
+}
+
+struct PresetCookie: Decodable {
+    let name: String
+    let value: String
+    let domain: String
+    let path: String?
+}
+
+// MARK: - CLI & Protocol Stdin Parsing
+
+struct AuthRequest {
+    let protocolMode: Bool
+    let mode: String // "sso_browser" or "full_session"
     let url: String?
-    let server: String?  // Full flow: --server vpn-gw1.corp.example/outside
+    let server: String?
     let timeout: TimeInterval
     let username: String?
     let password: String?
     let totpSecret: String?
     let manualOTPStdin: Bool
+    let webViewUserAgent: String?
+    let mimicry: SAMLClientMimicry
+    let presetCookies: [PresetCookie]
+    let selectors: SelectorConfig
 
     var hasCredentials: Bool {
         username != nil && password != nil
@@ -20,92 +106,209 @@ struct CLIArgs {
     var hasTOTP: Bool {
         totpSecret != nil
     }
+}
 
-    var isFullFlow: Bool {
-        server != nil
-    }
+private var isProtocolMode = false
 
-    static func parse() -> CLIArgs? {
-        let args = CommandLine.arguments
-        var url: String?
-        var server: String?
-        var timeout: TimeInterval = 300
-        var username: String?
-        var password: String?
-        var totpSecret: String?
-        var manualOTPStdin = false
+func parseRequest() -> AuthRequest? {
+    let args = CommandLine.arguments
+    var protocolStdin = false
+    var url: String?
+    var server: String?
+    var timeout: TimeInterval = 300
+    var username: String?
+    var password: String?
+    var totpSecret: String?
+    var manualOTPStdin = false
 
-        var i = 1
-        while i < args.count {
-            switch args[i] {
-            case "--url":
-                i += 1
-                guard i < args.count else { printError("--url requires a value"); return nil }
-                url = args[i]
-            case "--server":
-                i += 1
-                guard i < args.count else { printError("--server requires a value"); return nil }
-                server = args[i]
-            case "--timeout":
-                i += 1
-                guard i < args.count, let t = TimeInterval(args[i]) else {
-                    printError("--timeout requires a numeric value (seconds)"); return nil
-                }
-                timeout = t
-            case "--username":
-                i += 1
-                guard i < args.count else { printError("--username requires a value"); return nil }
-                username = args[i]
-            case "--password":
-                i += 1
-                guard i < args.count else { printError("--password requires a value"); return nil }
-                password = args[i]
-            case "--totp-secret":
-                i += 1
-                guard i < args.count else { printError("--totp-secret requires a value"); return nil }
-                totpSecret = args[i]
-            case "--manual-otp-stdin":
-                manualOTPStdin = true
-            case "--help", "-h":
-                printUsage(); exit(0)
-            case "--version":
-                print("vpn-auth 0.2.0"); exit(0)
-            default:
-                printError("unknown flag: \(args[i])"); return nil
-            }
+    var i = 1
+    while i < args.count {
+        switch args[i] {
+        case "--protocol-stdin":
+            protocolStdin = true
+        case "--url":
             i += 1
+            guard i < args.count else { printError("--url requires a value"); return nil }
+            url = args[i]
+        case "--server":
+            i += 1
+            guard i < args.count else { printError("--server requires a value"); return nil }
+            server = args[i]
+        case "--timeout":
+            i += 1
+            guard i < args.count, let t = TimeInterval(args[i]) else {
+                printError("--timeout requires a numeric value (seconds)"); return nil
+            }
+            timeout = t
+        case "--username":
+            i += 1
+            guard i < args.count else { printError("--username requires a value"); return nil }
+            username = args[i]
+        case "--password":
+            i += 1
+            guard i < args.count else { printError("--password requires a value"); return nil }
+            password = args[i]
+        case "--totp-secret":
+            i += 1
+            guard i < args.count else { printError("--totp-secret requires a value"); return nil }
+            totpSecret = args[i]
+        case "--manual-otp-stdin":
+            manualOTPStdin = true
+        case "--help", "-h":
+            printUsage(); exit(0)
+        case "--version":
+            print("vpn-auth 0.3.0"); exit(0)
+        default:
+            printError("unknown flag: \(args[i])"); return nil
         }
-
-        if url == nil && server == nil {
-            printError("either --url or --server is required")
-            return nil
-        }
-        return CLIArgs(url: url, server: server, timeout: timeout, username: username, password: password, totpSecret: totpSecret, manualOTPStdin: manualOTPStdin)
+        i += 1
     }
+
+    if protocolStdin {
+        isProtocolMode = true
+        return parseProtocolStdinRequest(timeoutOverride: timeout)
+    }
+
+    if url == nil && server == nil {
+        printError("either --protocol-stdin, --url, or --server is required")
+        return nil
+    }
+    let envCookies = loadEnvPresetCookies()
+    let mode = server != nil ? "full_session" : "sso_browser"
+    return AuthRequest(
+        protocolMode: false,
+        mode: mode,
+        url: url,
+        server: server,
+        timeout: timeout,
+        username: username,
+        password: password,
+        totpSecret: totpSecret,
+        manualOTPStdin: manualOTPStdin,
+        webViewUserAgent: nil,
+        mimicry: .defaultMimicry,
+        presetCookies: envCookies,
+        selectors: .defaults
+    )
+}
+
+func parseProtocolStdinRequest(timeoutOverride: TimeInterval) -> AuthRequest {
+    let rawData = readBoundedStdin(maxBytes: maxProtocolPayloadBytes + 1)
+    if rawData.count > maxProtocolPayloadBytes {
+        outputError("request exceeds \(maxProtocolPayloadBytes) bytes", code: "AUTH_DRIVER_INVALID_REQUEST")
+    }
+    guard !rawData.isEmpty else {
+        outputError("empty stdin request", code: "AUTH_DRIVER_INVALID_REQUEST")
+    }
+    guard let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
+        outputError("stdin must be a single JSON object", code: "AUTH_DRIVER_INVALID_REQUEST")
+    }
+    let proto = (obj["protocol"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard proto == authDriverProtocolV1 else {
+        outputError("unsupported protocol \"\(proto)\" (want \"\(authDriverProtocolV1)\")", code: "AUTH_DRIVER_UNSUPPORTED_PROTOCOL")
+    }
+
+    let mode = ((obj["mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "sso_browser"
+    guard mode == "sso_browser" || mode == "full_session" else {
+        outputError("unsupported mode \"\(mode)\"", code: "AUTH_DRIVER_INVALID_REQUEST")
+    }
+
+    let serverURL = nonEmptyString(obj["server_url"])
+    let ssoLoginURL = nonEmptyString(obj["sso_login_url"])
+
+    if mode == "sso_browser" && ssoLoginURL == nil {
+        outputError("sso_login_url is required in sso_browser mode", code: "AUTH_DRIVER_INVALID_REQUEST")
+    }
+    if mode == "full_session" && serverURL == nil {
+        outputError("server_url is required in full_session mode", code: "AUTH_DRIVER_INVALID_REQUEST")
+    }
+
+    let creds = obj["credentials"] as? [String: Any] ?? [:]
+    let username = nonEmptyString(creds["username"])
+    let password = nonEmptyString(creds["password"])
+    let totpSecret = nonEmptyString(creds["totp_secret"])
+    let manualOTPStdin = (creds["manual_otp_stdin"] as? Bool) ?? false
+
+    let mimicDict = obj["client_mimicry"] as? [String: Any] ?? [:]
+    let rawUA = nonEmptyString(mimicDict["user_agent"])
+    let rawVersion = nonEmptyString(mimicDict["version"])
+    let rawOS = nonEmptyString(mimicDict["os"])
+    let rawDeviceID = nonEmptyString(mimicDict["device_id"])
+    let rawAuthMethods = mimicDict["auth_methods"] as? [String]
+    let rawHeaders = mimicDict["http_headers"] as? [String: String]
+    let mimicry = SAMLClientMimicry(
+        userAgent: rawUA,
+        version: rawVersion,
+        os: rawOS,
+        deviceID: rawDeviceID,
+        authMethods: rawAuthMethods,
+        httpHeaders: rawHeaders
+    )
+
+    var cookies: [PresetCookie] = []
+    if let rawCookies = obj["preset_cookies"],
+       let cookieData = try? JSONSerialization.data(withJSONObject: rawCookies),
+       let decoded = try? JSONDecoder().decode([PresetCookie].self, from: cookieData) {
+        cookies = decoded
+    }
+
+    let driverConfig = obj["driver_config"] as? [String: Any]
+    let selectors = SelectorConfig.fromDriverConfig(driverConfig)
+
+    return AuthRequest(
+        protocolMode: true,
+        mode: mode,
+        url: ssoLoginURL,
+        server: mode == "full_session" ? serverURL : nil,
+        timeout: timeoutOverride,
+        username: username,
+        password: password,
+        totpSecret: totpSecret,
+        manualOTPStdin: manualOTPStdin,
+        webViewUserAgent: rawUA,
+        mimicry: mimicry,
+        presetCookies: cookies,
+        selectors: selectors
+    )
+}
+
+func readBoundedStdin(maxBytes: Int) -> Data {
+    var result = Data()
+    let handle = FileHandle.standardInput
+    while result.count < maxBytes {
+        let chunk = handle.readData(ofLength: min(16384, maxBytes - result.count))
+        if chunk.isEmpty { break }
+        result.append(chunk)
+    }
+    return result
+}
+
+func nonEmptyString(_ raw: Any?) -> String? {
+    guard let s = raw as? String else { return nil }
+    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
 }
 
 func printUsage() {
     let usage = """
-    vpn-auth — SAML VPN authentication via native WebView
+    vpn-auth — SAML VPN authentication via native WebView (wave-tun-auth-provider/v1)
 
     Usage:
-      vpn-auth --server <host/path> [options]   Full flow (recommended)
-      vpn-auth --url <auth-url> [options]        SAML URL only
+      vpn-auth --protocol-stdin                 Read wave-tun-auth-provider/v1 JSON on stdin (recommended)
+      vpn-auth --server <host/path> [options]   Standalone manual debug (full flow)
+      vpn-auth --url <auth-url> [options]       Standalone manual debug (SAML URL only)
 
     Options:
-      --server       VPN server host/path (e.g. vpn-gw1.corp.example/outside)
-      --url          Direct SAML authentication URL
-      --username     Auto-fill username
-      --password     Auto-fill password
-      --totp-secret  Base32 TOTP secret (uses totp-cli instant)
-      --manual-otp-stdin  Read SMS/manual OTP from stdin and submit it
-      --timeout      Authentication timeout in seconds (default: 300)
-      --version      Print version
-      --help         Show this help
-
-    Output:
-      JSON to stdout: {"cookie":"...","host":"..."}
-      With --server: outputs session cookie ready for openconnect
+      --protocol-stdin   Speak wave-tun-auth-provider/v1 over stdin/stdout (zero secrets in argv)
+      --server           VPN server host/path (standalone debug)
+      --url              Direct SAML authentication URL (standalone debug)
+      --username         Auto-fill username (standalone debug)
+      --password         Auto-fill password (standalone debug)
+      --totp-secret      Base32 TOTP secret (standalone debug)
+      --manual-otp-stdin Read manual OTP from stdin (standalone debug)
+      --timeout          Authentication timeout in seconds (default: 300)
+      --version          Print version
+      --help             Show this help
     """
     FileHandle.standardError.write(Data((usage + "\n").utf8))
 }
@@ -125,13 +328,25 @@ func outputJSON(_ dict: [String: Any]) {
         exit(1)
     }
     print(str)
+    fflush(stdout)
 }
 
-func outputError(_ message: String) -> Never {
-    let dict: [String: Any] = ["error": message]
+func outputError(_ message: String, code: String = "AUTH_DRIVER_FAILED") -> Never {
+    let dict: [String: Any]
+    if isProtocolMode {
+        dict = [
+            "protocol": authDriverProtocolV1,
+            "ok": false,
+            "error_code": code,
+            "error": message,
+        ]
+    } else {
+        dict = ["error": message]
+    }
     if let data = try? JSONSerialization.data(withJSONObject: dict),
        let str = String(data: data, encoding: .utf8) {
         print(str)
+        fflush(stdout)
     }
     exit(1)
 }
@@ -165,7 +380,7 @@ func navigationFailureSummary(_ error: Error) -> String {
     var parts = [
         "domain=\(nsError.domain)",
         "code=\(nsError.code)",
-        "description=\(nsError.localizedDescription)"
+        "description=\(nsError.localizedDescription)",
     ]
     if let failingURL = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL {
         parts.append("failingURL=\(sanitizeLogURL(failingURL.absoluteString))")
@@ -175,22 +390,20 @@ func navigationFailureSummary(_ error: Error) -> String {
     return parts.joined(separator: " ")
 }
 
-struct PresetCookie: Decodable {
-    let name: String
-    let value: String
-    let domain: String
-    let path: String?
-}
-
-func loadPresetCookies(into store: WKHTTPCookieStore, completion: @escaping () -> Void) {
+func loadEnvPresetCookies() -> [PresetCookie] {
     guard let raw = ProcessInfo.processInfo.environment["VPN_AUTH_PRESET_COOKIES_JSON"],
           let data = raw.data(using: .utf8),
-          let cookies = try? JSONDecoder().decode([PresetCookie].self, from: data),
-          !cookies.isEmpty else {
+          let cookies = try? JSONDecoder().decode([PresetCookie].self, from: data) else {
+        return []
+    }
+    return cookies
+}
+
+func installPresetCookies(_ cookies: [PresetCookie], into store: WKHTTPCookieStore, completion: @escaping () -> Void) {
+    guard !cookies.isEmpty else {
         completion()
         return
     }
-
     printInfo("preloading cookies: \(cookies.map { $0.name }.joined(separator: ", "))")
 
     func install(_ index: Int) {
@@ -198,7 +411,6 @@ func loadPresetCookies(into store: WKHTTPCookieStore, completion: @escaping () -
             completion()
             return
         }
-
         let cookie = cookies[index]
         let properties: [HTTPCookiePropertyKey: Any] = [
             .name: cookie.name,
@@ -207,12 +419,10 @@ func loadPresetCookies(into store: WKHTTPCookieStore, completion: @escaping () -
             .path: cookie.path ?? "/",
             .secure: true,
         ]
-
         guard let httpCookie = HTTPCookie(properties: properties) else {
             install(index + 1)
             return
         }
-
         store.setCookie(httpCookie) {
             install(index + 1)
         }
@@ -249,52 +459,63 @@ func generateTOTP(secret: String) -> String? {
     }
 
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    let code = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-    return code
+    return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-// MARK: - JS Injection Scripts
+// MARK: - Safe JSON-Encoded JS Injection
 
-/// Keycloak login form: fill username when visible, always fill password, submit.
-func loginFormScript(username: String, password: String) -> String {
-    // Some Keycloak SSO pages use Vue.js custom input components.
-    // We need to set the underlying <input> values and dispatch events for Vue reactivity.
+func jsJSON(_ value: Any) -> String {
+    guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]),
+          let str = String(data: data, encoding: .utf8) else {
+        return "null"
+    }
+    return str
+}
+
+func loginFormScript(username: String, password: String, selectors: SelectorConfig) -> String {
+    let userSels = jsJSON(selectors.username)
+    let passSels = jsJSON(selectors.password)
+    let submitSels = jsJSON(selectors.submit)
+    let userVal = jsJSON(username)
+    let passVal = jsJSON(password)
     return """
     (function() {
+        var userSelectors = \(userSels);
+        var passSelectors = \(passSels);
+        var submitSelectors = \(submitSels);
+        function findFirst(root, list) {
+            for (var i = 0; i < list.length; i++) {
+                try {
+                    var el = root.querySelector(list[i]);
+                    if (el) return el;
+                } catch (_) {}
+            }
+            return null;
+        }
+        function setNativeValue(el, value) {
+            var proto = Object.getPrototypeOf(el);
+            var setter = Object.getOwnPropertyDescriptor(proto, 'value') ||
+                         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+            if (setter && setter.set) {
+                setter.set.call(el, value);
+            } else {
+                el.value = value;
+            }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
         function fillAndSubmit() {
-            var userInput = document.querySelector('#username')
-                         || document.querySelector('input[name="username"]')
-                         || document.querySelector('input[type="email"]')
-                         || document.querySelector('input[autocomplete="username"]');
-            var passInput = document.querySelector('#password')
-                         || document.querySelector('input[name="password"]')
-                         || document.querySelector('input[type="password"]')
-                         || document.querySelector('input[autocomplete="current-password"]');
+            var userInput = findFirst(document, userSelectors);
+            var passInput = findFirst(document, passSelectors);
             if (!passInput) return false;
-
-            function setNativeValue(el, value) {
-                var proto = Object.getPrototypeOf(el);
-                var setter = Object.getOwnPropertyDescriptor(proto, 'value') ||
-                             Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
-                if (setter && setter.set) {
-                    setter.set.call(el, value);
-                } else {
-                    el.value = value;
-                }
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-
             if (userInput) {
-                setNativeValue(userInput, '\(username.replacingOccurrences(of: "'", with: "\\'"))');
+                setNativeValue(userInput, \(userVal));
             }
-            setNativeValue(passInput, '\(password.replacingOccurrences(of: "'", with: "\\'"))');
-
-            // Small delay for Vue reactivity to process
+            setNativeValue(passInput, \(passVal));
             setTimeout(function() {
-                var form = document.querySelector('form');
+                var form = passInput.closest('form') || document.querySelector('form');
                 if (form) {
-                    var submitBtn = form.querySelector('button[type="submit"], input[type="submit"], .button');
+                    var submitBtn = findFirst(form, submitSelectors) || findFirst(document, submitSelectors);
                     if (submitBtn) {
                         submitBtn.click();
                     } else {
@@ -304,8 +525,6 @@ func loginFormScript(username: String, password: String) -> String {
             }, 300);
             return true;
         }
-
-        // Try immediately, then poll (page may still be loading Vue)
         if (!fillAndSubmit()) {
             var attempts = 0;
             var interval = setInterval(function() {
@@ -319,36 +538,43 @@ func loginFormScript(username: String, password: String) -> String {
     """
 }
 
-/// Username-only form: fill username/email, submit, then wait for the password page.
-func usernameOnlyFormScript(username: String) -> String {
+func usernameOnlyFormScript(username: String, selectors: SelectorConfig) -> String {
+    let userSels = jsJSON(selectors.username)
+    let submitSels = jsJSON(selectors.submit)
+    let userVal = jsJSON(username)
     return """
     (function() {
-        function fillAndSubmit() {
-            var userInput = document.querySelector('#username')
-                         || document.querySelector('input[name="username"]')
-                         || document.querySelector('input[type="email"]')
-                         || document.querySelector('input[autocomplete="username"]');
-            if (!userInput) return false;
-
-            function setNativeValue(el, value) {
-                var proto = Object.getPrototypeOf(el);
-                var setter = Object.getOwnPropertyDescriptor(proto, 'value') ||
-                             Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
-                if (setter && setter.set) {
-                    setter.set.call(el, value);
-                } else {
-                    el.value = value;
-                }
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
+        var userSelectors = \(userSels);
+        var submitSelectors = \(submitSels);
+        function findFirst(root, list) {
+            for (var i = 0; i < list.length; i++) {
+                try {
+                    var el = root.querySelector(list[i]);
+                    if (el) return el;
+                } catch (_) {}
             }
-
-            setNativeValue(userInput, '\(username.replacingOccurrences(of: "'", with: "\\'"))');
-
+            return null;
+        }
+        function setNativeValue(el, value) {
+            var proto = Object.getPrototypeOf(el);
+            var setter = Object.getOwnPropertyDescriptor(proto, 'value') ||
+                         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+            if (setter && setter.set) {
+                setter.set.call(el, value);
+            } else {
+                el.value = value;
+            }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        function fillAndSubmit() {
+            var userInput = findFirst(document, userSelectors);
+            if (!userInput) return false;
+            setNativeValue(userInput, \(userVal));
             setTimeout(function() {
                 var form = userInput.closest('form') || document.querySelector('form');
                 if (form) {
-                    var submitBtn = form.querySelector('button[type="submit"], input[type="submit"], .button');
+                    var submitBtn = findFirst(form, submitSelectors) || findFirst(document, submitSelectors);
                     if (submitBtn) {
                         submitBtn.click();
                     } else {
@@ -358,7 +584,6 @@ func usernameOnlyFormScript(username: String) -> String {
             }, 300);
             return true;
         }
-
         if (!fillAndSubmit()) {
             var attempts = 0;
             var interval = setInterval(function() {
@@ -372,35 +597,40 @@ func usernameOnlyFormScript(username: String) -> String {
     """
 }
 
-/// OTP form: fill TOTP code, submit.
-func otpFormScript(code: String) -> String {
+func otpFormScript(code: String, selectors: SelectorConfig) -> String {
+    let otpSels = jsJSON(selectors.otp)
+    let submitSels = jsJSON(selectors.submit)
+    let codeVal = jsJSON(code)
     return """
     (function() {
+        var otpSelectors = \(otpSels);
+        var submitSelectors = \(submitSels);
+        function findFirst(root, list) {
+            for (var i = 0; i < list.length; i++) {
+                try {
+                    var el = root.querySelector(list[i]);
+                    if (el) return el;
+                } catch (_) {}
+            }
+            return null;
+        }
         function fillAndSubmit() {
-            // Keycloak OTP field: input named 'otp' or 'totp' or type='tel' for code
-            var otpInput = document.querySelector('input[name="otp"]')
-                        || document.querySelector('input[name="totp"]')
-                        || document.querySelector('input[id="otp"]')
-                        || document.querySelector('input[autocomplete="one-time-code"]')
-                        || document.querySelector('input[type="tel"]')
-                        || document.querySelector('input[type="number"]');
+            var otpInput = findFirst(document, otpSelectors);
             if (!otpInput) return false;
-
             var proto = Object.getPrototypeOf(otpInput);
             var setter = Object.getOwnPropertyDescriptor(proto, 'value') ||
                          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
             if (setter && setter.set) {
-                setter.set.call(otpInput, '\(code)');
+                setter.set.call(otpInput, \(codeVal));
             } else {
-                otpInput.value = '\(code)';
+                otpInput.value = \(codeVal);
             }
             otpInput.dispatchEvent(new Event('input', { bubbles: true }));
             otpInput.dispatchEvent(new Event('change', { bubbles: true }));
-
             setTimeout(function() {
-                var form = otpInput.closest('form');
+                var form = otpInput.closest('form') || document.querySelector('form');
                 if (form) {
-                    var submitBtn = form.querySelector('button[type="submit"], input[type="submit"], .button');
+                    var submitBtn = findFirst(form, submitSelectors) || findFirst(document, submitSelectors);
                     if (submitBtn) {
                         submitBtn.click();
                     } else {
@@ -410,7 +640,6 @@ func otpFormScript(code: String) -> String {
             }, 300);
             return true;
         }
-
         if (!fillAndSubmit()) {
             var attempts = 0;
             var interval = setInterval(function() {
@@ -424,33 +653,32 @@ func otpFormScript(code: String) -> String {
     """
 }
 
-/// Detect what page we're on: 'login', 'username_only', 'otp', or 'unknown'.
-func pageDetectionScript() -> String {
+func pageDetectionScript(selectors: SelectorConfig) -> String {
+    let userSels = jsJSON(selectors.username)
+    let passSels = jsJSON(selectors.password)
+    let otpSels = jsJSON(selectors.otp.filter { !$0.contains("type=\"tel\"") && !$0.contains("type=\"number\"") })
+    let submitSels = jsJSON(selectors.submit)
     return """
     (function() {
-        var userInput = document.querySelector('#username')
-            || document.querySelector('input[name="username"]')
-            || document.querySelector('input[type="email"]')
-            || document.querySelector('input[autocomplete="username"]');
-        var hasSubmit = !!(document.querySelector('form')
-            || document.querySelector('button[type="submit"]')
-            || document.querySelector('input[type="submit"]')
-            || document.querySelector('button[name="login"]'));
-        if (document.querySelector('#password')
-            || document.querySelector('input[name="password"]')
-            || document.querySelector('input[type="password"]')
-            || document.querySelector('input[autocomplete="current-password"]')) return 'login';
-        if (document.querySelector('input[name="otp"]')
-            || document.querySelector('input[name="totp"]')
-            || document.querySelector('input[id="otp"]')
-            || document.querySelector('input[autocomplete="one-time-code"]')) return 'otp';
+        function findFirst(list) {
+            for (var i = 0; i < list.length; i++) {
+                try {
+                    var el = document.querySelector(list[i]);
+                    if (el) return el;
+                } catch (_) {}
+            }
+            return null;
+        }
+        if (findFirst(\(passSels))) return 'login';
+        if (findFirst(\(otpSels))) return 'otp';
+        var userInput = findFirst(\(userSels));
+        var hasSubmit = !!(document.querySelector('form') || findFirst(\(submitSels)));
         if (userInput && hasSubmit) return 'username_only';
         return 'unknown';
     })();
     """
 }
 
-/// Emit a safe snapshot for pages we do not recognize yet.
 func unknownPageSnapshotScript() -> String {
     return """
     (function() {
@@ -465,12 +693,10 @@ func unknownPageSnapshotScript() -> String {
                 return value || '';
             }
         }
-
         function truncate(value, limit) {
             value = value || '';
             return value.length > limit ? value.slice(0, limit) : value;
         }
-
         function summarizeInput(el) {
             return {
                 type: el.type || '',
@@ -479,18 +705,15 @@ func unknownPageSnapshotScript() -> String {
                 autocomplete: el.autocomplete || ''
             };
         }
-
         function summarizeForm(el) {
             return {
                 action: sanitizeURL(el.action || ''),
                 method: (el.method || '').toLowerCase()
             };
         }
-
         function summarizeFrame(el) {
             return truncate(sanitizeURL(el.src || ''), 160);
         }
-
         var payload = {
             title: truncate(document.title || '', 160),
             readyState: document.readyState || '',
@@ -502,7 +725,6 @@ func unknownPageSnapshotScript() -> String {
             inputs: Array.from(document.querySelectorAll('input')).slice(0, 12).map(summarizeInput),
             iframes: Array.from(document.querySelectorAll('iframe')).slice(0, 6).map(summarizeFrame)
         };
-
         return JSON.stringify(payload);
     })();
     """
@@ -515,7 +737,7 @@ class AuthAppDelegate: NSObject, NSApplicationDelegate {
     var webView: WKWebView!
     var navigationHandler: AuthNavigationDelegate!
     var timeoutTimer: Timer?
-    let args: CLIArgs
+    let req: AuthRequest
     let effectiveURL: String
     let samlFlow: SAMLFlowResult?
     private var loginAttempted = false
@@ -525,8 +747,8 @@ class AuthAppDelegate: NSObject, NSApplicationDelegate {
     private var repeatedUnknownSnapshotCount = 0
     private var manualOTPReadInProgress = false
 
-    init(args: CLIArgs, url: String, samlFlow: SAMLFlowResult?) {
-        self.args = args
+    init(req: AuthRequest, url: String, samlFlow: SAMLFlowResult?) {
+        self.req = req
         self.effectiveURL = url
         self.samlFlow = samlFlow
         super.init()
@@ -536,7 +758,6 @@ class AuthAppDelegate: NSObject, NSApplicationDelegate {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
 
-        // Clear old cookies/cache to avoid stale SSO sessions
         let dataStore = config.websiteDataStore
         dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
                             modifiedSince: Date.distantPast) {
@@ -544,12 +765,15 @@ class AuthAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 640), configuration: config)
-        navigationHandler = AuthNavigationDelegate(samlFlow: samlFlow)
+        if let customUA = req.webViewUserAgent, !customUA.isEmpty {
+            webView.customUserAgent = customUA
+            printInfo("applied custom WebView user-agent")
+        }
+        navigationHandler = AuthNavigationDelegate(req: req, samlFlow: samlFlow)
         webView.navigationDelegate = navigationHandler
 
         config.websiteDataStore.httpCookieStore.add(navigationHandler)
 
-        // Window — show if manual mode, minimize if auto mode
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 480, height: 640),
             styleMask: [.titled, .closable, .resizable],
@@ -560,35 +784,33 @@ class AuthAppDelegate: NSObject, NSApplicationDelegate {
         window.contentView = webView
         window.center()
 
-        if args.hasCredentials {
+        if req.hasCredentials {
             printInfo("auto-login mode (credentials provided)")
-            // Still show window — useful for debugging, can hide later
         } else {
             printInfo("manual mode — please log in via the window")
         }
         window.makeKeyAndOrderFront(nil)
 
         guard let url = URL(string: effectiveURL) else {
-            outputError("invalid URL: \(effectiveURL)")
+            outputError("invalid URL: \(sanitizeLogURL(effectiveURL))", code: "AUTH_DRIVER_INVALID_REQUEST")
         }
-        loadPresetCookies(into: config.websiteDataStore.httpCookieStore) {
+        installPresetCookies(req.presetCookies, into: config.websiteDataStore.httpCookieStore) {
             self.webView.load(URLRequest(url: url))
         }
 
-        // Poll for page changes to inject credentials
-        if args.hasCredentials || args.manualOTPStdin {
+        if req.hasCredentials || req.manualOTPStdin {
             Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
                 self?.checkPageAndAutoFill(timer: timer)
             }
         }
 
-        timeoutTimer = Timer.scheduledTimer(withTimeInterval: args.timeout, repeats: false) { _ in
-            outputError("authentication timed out after \(Int(self.args.timeout))s")
+        timeoutTimer = Timer.scheduledTimer(withTimeInterval: req.timeout, repeats: false) { _ in
+            outputError("authentication timed out after \(Int(self.req.timeout))s", code: "AUTH_DRIVER_TIMEOUT")
         }
     }
 
     private func checkPageAndAutoFill(timer: Timer) {
-        webView.evaluateJavaScript(pageDetectionScript()) { [weak self] result, error in
+        webView.evaluateJavaScript(pageDetectionScript(selectors: req.selectors)) { [weak self] result, error in
             guard let self = self, let pageType = result as? String else {
                 if let error = error { printError("page detect error: \(error)") }
                 return
@@ -599,10 +821,10 @@ class AuthAppDelegate: NSObject, NSApplicationDelegate {
             case "login":
                 self.lastUnknownSnapshot = ""
                 self.repeatedUnknownSnapshotCount = 0
-                if !self.loginAttempted, let username = self.args.username, let password = self.args.password {
+                if !self.loginAttempted, let username = self.req.username, let password = self.req.password {
                     self.loginAttempted = true
                     printInfo("detected login page — auto-filling credentials")
-                    let script = loginFormScript(username: username, password: password)
+                    let script = loginFormScript(username: username, password: password, selectors: self.req.selectors)
                     self.webView.evaluateJavaScript(script) { _, err in
                         if let err = err { printError("login injection error: \(err)") }
                     }
@@ -611,10 +833,10 @@ class AuthAppDelegate: NSObject, NSApplicationDelegate {
             case "username_only":
                 self.lastUnknownSnapshot = ""
                 self.repeatedUnknownSnapshotCount = 0
-                if !self.usernameOnlyAttempted, let username = self.args.username {
+                if !self.usernameOnlyAttempted, let username = self.req.username {
                     self.usernameOnlyAttempted = true
                     printInfo("detected username-only page — auto-filling username")
-                    let script = usernameOnlyFormScript(username: username)
+                    let script = usernameOnlyFormScript(username: username, selectors: self.req.selectors)
                     self.webView.evaluateJavaScript(script) { _, err in
                         if let err = err { printError("username-only injection error: \(err)") }
                     }
@@ -623,7 +845,7 @@ class AuthAppDelegate: NSObject, NSApplicationDelegate {
             case "otp":
                 self.lastUnknownSnapshot = ""
                 self.repeatedUnknownSnapshotCount = 0
-                if let secret = self.args.totpSecret {
+                if let secret = self.req.totpSecret {
                     printInfo("detected OTP page — generating TOTP code")
                     guard let code = generateTOTP(secret: secret) else {
                         printError("TOTP generation failed — falling back to manual entry")
@@ -634,12 +856,12 @@ class AuthAppDelegate: NSObject, NSApplicationDelegate {
                     }
                     self.lastSubmittedOTPCode = code
                     printInfo("generated TOTP code")
-                    let script = otpFormScript(code: code)
+                    let script = otpFormScript(code: code, selectors: self.req.selectors)
                     self.webView.evaluateJavaScript(script) { _, err in
                         if let err = err { printError("OTP injection error: \(err)") }
                     }
-                } else if self.args.manualOTPStdin {
-                    self.requestManualOTPFromStdin()
+                } else if self.req.manualOTPStdin {
+                    self.requestManualOTP()
                 }
 
             default:
@@ -648,9 +870,7 @@ class AuthAppDelegate: NSObject, NSApplicationDelegate {
                         printError("unknown page snapshot error: \(err)")
                         return
                     }
-                    guard let snapshot = result as? String else {
-                        return
-                    }
+                    guard let snapshot = result as? String else { return }
                     if snapshot != self.lastUnknownSnapshot {
                         self.lastUnknownSnapshot = snapshot
                         self.repeatedUnknownSnapshotCount = 1
@@ -667,31 +887,42 @@ class AuthAppDelegate: NSObject, NSApplicationDelegate {
                         }
                     }
                 }
-                break
             }
         }
     }
 
-    private func requestManualOTPFromStdin() {
-        if manualOTPReadInProgress {
-            return
-        }
+    private func requestManualOTP() {
+        if manualOTPReadInProgress { return }
         manualOTPReadInProgress = true
-        printInfo("detected OTP page — waiting for manual code on stdin")
-        printInfo("manual OTP required — enter code in terminal and press Return")
+        printInfo("detected OTP page — enter code in WebView window or terminal")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let rawCode = readLine()
+            guard let self = self else { return }
+            let rawCode: String?
+            if self.req.protocolMode {
+                // Stdin was consumed for the v1 JSON request; read from /dev/tty if available.
+                if let tty = fopen("/dev/tty", "r") {
+                    defer { fclose(tty) }
+                    var buf = [CChar](repeating: 0, count: 128)
+                    if fgets(&buf, Int32(buf.count), tty) != nil {
+                        rawCode = String(cString: buf)
+                    } else {
+                        rawCode = nil
+                    }
+                } else {
+                    rawCode = nil
+                }
+            } else {
+                rawCode = readLine()
+            }
             DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.manualOTPReadInProgress = false
                 guard let code = rawCode?.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty else {
-                    printError("manual OTP stdin was empty")
                     return
                 }
+                self.manualOTPReadInProgress = false
                 self.lastSubmittedOTPCode = code
                 printInfo("received manual OTP code")
-                let script = otpFormScript(code: code)
+                let script = otpFormScript(code: code, selectors: self.req.selectors)
                 self.webView.evaluateJavaScript(script) { _, err in
                     if let err = err { printError("manual OTP injection error: \(err)") }
                 }
@@ -723,13 +954,15 @@ class AuthAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-// MARK: - Navigation Delegate (auth completion detection)
+// MARK: - Navigation Delegate
 
 class AuthNavigationDelegate: NSObject, WKNavigationDelegate, WKHTTPCookieStoreObserver {
     private var completed = false
+    let req: AuthRequest
     let samlFlow: SAMLFlowResult?
 
-    init(samlFlow: SAMLFlowResult?) {
+    init(req: AuthRequest, samlFlow: SAMLFlowResult?) {
+        self.req = req
         self.samlFlow = samlFlow
         super.init()
     }
@@ -737,16 +970,13 @@ class AuthNavigationDelegate: NSObject, WKNavigationDelegate, WKHTTPCookieStoreO
     func webView(_ webView: WKWebView,
                  decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-
         guard let url = navigationAction.request.url else {
             decisionHandler(.allow)
             return
         }
-
         let urlString = url.absoluteString
         printInfo("navigation: \(sanitizeLogURL(urlString))")
 
-        // AnyConnect SSO-v2 localhost callback
         if urlString.hasPrefix("http://localhost:29786/") {
             let pathComponents = url.pathComponents
             if let token = pathComponents.last, token != "/" {
@@ -756,9 +986,7 @@ class AuthNavigationDelegate: NSObject, WKNavigationDelegate, WKHTTPCookieStoreO
             }
         }
 
-        // Detect the sso-v2-login-final page (Cisco SAML completion page)
         if urlString.contains("saml_ac_login.html") || urlString.contains("+CSCOE+/saml") {
-            // Check cookies after a short delay (cookie may be set on this redirect)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                 webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
                     for cookie in cookies {
@@ -816,48 +1044,74 @@ class AuthNavigationDelegate: NSObject, WKNavigationDelegate, WKHTTPCookieStoreO
         }
         printInfo("trigger cookie: \(cookieName)")
 
-        // If full flow — complete SAML handshake with ASA to get session cookie
+        let serializedCookies: [[String: String]] = cookies.map {
+            [
+                "name": $0.name,
+                "value": $0.value,
+                "domain": $0.domain,
+                "path": $0.path,
+            ]
+        }
+
         if let flow = samlFlow {
-            printInfo("got SAML token — completing ASA handshake...")
+            printInfo("got SAML token — completing gateway handshake...")
             if let session = completeSAMLAuth(
                 serverHost: flow.serverHost,
                 opaqueXML: flow.opaqueXML,
-                samlToken: cookie
+                samlToken: cookie,
+                mimicry: req.mimicry
             ) {
                 printInfo("got VPN session cookie!")
-                let result: [String: Any] = [
-                    "cookie": session.cookie,
-                    "host": session.host,
-                    "timestamp": ISO8601DateFormatter().string(from: Date()),
-                ]
-                outputJSON(result)
+                if req.protocolMode {
+                    outputJSON([
+                        "protocol": authDriverProtocolV1,
+                        "ok": true,
+                        "kind": "openconnect_cookie",
+                        "cookie": session.cookie,
+                        "cookie_name": "webvpn",
+                        "host": session.host,
+                    ])
+                } else {
+                    outputJSON([
+                        "cookie": session.cookie,
+                        "host": session.host,
+                        "timestamp": ISO8601DateFormatter().string(from: Date()),
+                    ])
+                }
             } else {
-                // Fallback: output the SAML token directly
-                printError("ASA handshake failed — outputting raw SAML token")
-                let result: [String: Any] = [
+                if req.protocolMode {
+                    outputError("gateway handshake failed after SSO", code: "AUTH_DRIVER_FAILED")
+                }
+                printError("gateway handshake failed — outputting raw SAML token")
+                outputJSON([
                     "cookie": cookie,
                     "host": host,
                     "saml_token": true,
                     "timestamp": ISO8601DateFormatter().string(from: Date()),
-                ]
-                outputJSON(result)
+                ])
             }
         } else {
             printInfo("auth complete! Got token cookie.")
-            let result: [String: Any] = [
-                "cookie": cookie,
-                "cookie_name": cookieName,
-                "cookies": cookies.map { [
-                    "name": $0.name,
-                    "value": $0.value,
-                    "domain": $0.domain,
-                    "path": $0.path,
-                ] },
-                "host": host,
-                "url": url,
-                "timestamp": ISO8601DateFormatter().string(from: Date()),
-            ]
-            outputJSON(result)
+            if req.protocolMode {
+                outputJSON([
+                    "protocol": authDriverProtocolV1,
+                    "ok": true,
+                    "kind": "sso_token",
+                    "token": cookie,
+                    "cookie_name": cookieName,
+                    "host": host,
+                    "cookies": serializedCookies,
+                ])
+            } else {
+                outputJSON([
+                    "cookie": cookie,
+                    "cookie_name": cookieName,
+                    "cookies": serializedCookies,
+                    "host": host,
+                    "url": url,
+                    "timestamp": ISO8601DateFormatter().string(from: Date()),
+                ])
+            }
         }
 
         DispatchQueue.main.async {
@@ -868,12 +1122,11 @@ class AuthNavigationDelegate: NSObject, WKNavigationDelegate, WKHTTPCookieStoreO
 
 // MARK: - Entry point
 
-guard let args = CLIArgs.parse() else {
+guard let req = parseRequest() else {
     exit(1)
 }
 
-// Verify totp-cli is available if TOTP secret provided
-if args.hasTOTP {
+if req.hasTOTP {
     let check = Process()
     check.executableURL = URL(fileURLWithPath: "/usr/bin/env")
     check.arguments = ["which", "totp-cli"]
@@ -882,29 +1135,29 @@ if args.hasTOTP {
     try? check.run()
     check.waitUntilExit()
     if check.terminationStatus != 0 {
-        printError("totp-cli not found — install with: brew install totp-cli")
-        exit(1)
+        outputError("totp-cli not found — install with: brew install totp-cli", code: "AUTH_DRIVER_FAILED")
     }
 }
 
-// Full flow: --server → fetch SAML config from ASA first
 var samlFlow: SAMLFlowResult?
 var effectiveURL: String
 
-if let server = args.server {
-    printInfo("full flow: fetching SAML config from \(server)...")
-    guard let flow = fetchSAMLConfig(server: server) else {
-        outputError("failed to get SAML config from ASA")
+if let server = req.server {
+    printInfo("full flow: fetching SAML config from \(sanitizeLogURL(server))...")
+    guard let flow = fetchSAMLConfig(server: server, mimicry: req.mimicry) else {
+        outputError("failed to get SAML config from gateway", code: "AUTH_DRIVER_FAILED")
     }
     samlFlow = flow
     effectiveURL = flow.samlURL
+} else if let url = req.url {
+    effectiveURL = url
 } else {
-    effectiveURL = args.url!
+    outputError("missing authentication URL", code: "AUTH_DRIVER_INVALID_REQUEST")
 }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 
-let delegate = AuthAppDelegate(args: args, url: effectiveURL, samlFlow: samlFlow)
+let delegate = AuthAppDelegate(req: req, url: effectiveURL, samlFlow: samlFlow)
 app.delegate = delegate
 app.run()

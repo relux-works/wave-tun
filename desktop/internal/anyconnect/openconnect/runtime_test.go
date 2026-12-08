@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1108,7 +1109,7 @@ func TestScriptDiagnosticsWrapperScriptIncludesSupplementalDNSShim(t *testing.T)
 }
 
 func TestScriptDiagnosticsWrapperScriptKeepsResolverShimForSplitInclude(t *testing.T) {
-	script := scriptDiagnosticsWrapperScript("/tmp/openconnect.log", "/Users/alexis/.local/bin/vpn-slice --domains-vpn-dns corp.example 10.0.0.0/8", &supplementalResolverSpec{
+	script := scriptDiagnosticsWrapperScript("/tmp/openconnect.log", "/Users/operator/.local/bin/vpn-slice --domains-vpn-dns corp.example 10.0.0.0/8", &supplementalResolverSpec{
 		Label:                "split-include",
 		SearchDomain:         "corp.example",
 		Nameservers:          []string{"10.23.16.4", "10.23.0.23"},
@@ -1152,7 +1153,7 @@ func TestScriptDiagnosticsWrapperScriptKeepsResolverShimForSplitInclude(t *testi
 func TestPrepareVPNslicePythonCompatWritesDistutilsShim(t *testing.T) {
 	helperDir := t.TempDir()
 
-	pyCompatDir, err := prepareVPNslicePythonCompat(helperDir, "/Users/alexis/.local/bin/vpn-slice --domains-vpn-dns corp.example 10.0.0.0/8")
+	pyCompatDir, err := prepareVPNslicePythonCompat(helperDir, "/Users/operator/.local/bin/vpn-slice --domains-vpn-dns corp.example 10.0.0.0/8")
 	if err != nil {
 		t.Fatalf("prepareVPNslicePythonCompat() error = %v", err)
 	}
@@ -1266,8 +1267,8 @@ func TestAppendOpenConnectClientIdentityArgsIncludesCiscoLikeFlags(t *testing.T)
 	args := appendOpenConnectClientIdentityArgs([]string{"--protocol=anyconnect"}, aggregateAuthClientProfile{
 		Version:      "4.10.07061",
 		DeviceID:     "mac-intel",
-		ComputerName: "Alexis M1 Max",
-	}, "Alexis-M1-Max", ClientMimicry{})
+		ComputerName: "Workstation",
+	}, "workstation-1", ClientMimicry{})
 
 	for _, needle := range []string{
 		"--useragent=AnyConnect",
@@ -1275,7 +1276,7 @@ func TestAppendOpenConnectClientIdentityArgsIncludesCiscoLikeFlags(t *testing.T)
 		"--version-string",
 		"4.10.07061",
 		"--local-hostname",
-		"Alexis-M1-Max",
+		"workstation-1",
 	} {
 		if !containsString(args, needle) {
 			t.Fatalf("args = %#v, want %q", args, needle)
@@ -1393,11 +1394,12 @@ func TestPrepareOpenConnectAuthHelpersCreatesBrowserAndCSDWrappers(t *testing.T)
 	}
 
 	env := envSliceToMap(spec.Env)
-	if env["OPENCONNECT_TUN_BROWSER_MODE"] != "vpn_auth" {
-		t.Fatalf("OPENCONNECT_TUN_BROWSER_MODE = %q, want vpn_auth", env["OPENCONNECT_TUN_BROWSER_MODE"])
+	if env["OPENCONNECT_TUN_BROWSER_MODE"] != "auth_driver" {
+		t.Fatalf("OPENCONNECT_TUN_BROWSER_MODE = %q, want auth_driver", env["OPENCONNECT_TUN_BROWSER_MODE"])
 	}
-	if env["OPENCONNECT_TUN_VPN_AUTH_BIN"] != vpnAuthPath {
-		t.Fatalf("OPENCONNECT_TUN_VPN_AUTH_BIN = %q, want %q", env["OPENCONNECT_TUN_VPN_AUTH_BIN"], vpnAuthPath)
+	reqFile := env["OPENCONNECT_TUN_AUTH_REQUEST_FILE"]
+	if reqFile == "" {
+		t.Fatalf("OPENCONNECT_TUN_AUTH_REQUEST_FILE missing: %+v", env)
 	}
 	if env["OPENCONNECT_TUN_JSON_PYTHON"] != pythonPath {
 		t.Fatalf("OPENCONNECT_TUN_JSON_PYTHON = %q, want %q", env["OPENCONNECT_TUN_JSON_PYTHON"], pythonPath)
@@ -1409,15 +1411,35 @@ func TestPrepareOpenConnectAuthHelpersCreatesBrowserAndCSDWrappers(t *testing.T)
 		filepath.Clean(env["OPENCONNECT_TUN_CSD_POST_BIN"]) != filepath.Clean("/private"+stableScript) {
 		t.Fatalf("OPENCONNECT_TUN_CSD_POST_BIN = %q, want %q", env["OPENCONNECT_TUN_CSD_POST_BIN"], stableScript)
 	}
-	if env["OPENCONNECT_TUN_VPN_AUTH_USERNAME"] != "alice" || env["OPENCONNECT_TUN_VPN_AUTH_PASSWORD"] != "secret" || env["OPENCONNECT_TUN_VPN_AUTH_TOTP_SECRET"] != "totp" {
-		t.Fatalf("browser wrapper credential env missing: %+v", env)
+	// Verify zero secrets leak into environment variables.
+	for k, v := range env {
+		if strings.Contains(v, "secret") || strings.Contains(v, "totp") || strings.Contains(k, "PASSWORD") || strings.Contains(k, "TOTP") {
+			t.Fatalf("secret leaked in helper env %s=%q", k, v)
+		}
+	}
+	rawReq, err := os.ReadFile(reqFile)
+	if err != nil {
+		t.Fatalf("ReadFile(reqFile) error = %v", err)
+	}
+	var envelope struct {
+		Command []string          `json:"command"`
+		Request AuthDriverRequest `json:"request"`
+	}
+	if err := json.Unmarshal(rawReq, &envelope); err != nil {
+		t.Fatalf("Unmarshal(reqFile) error = %v", err)
+	}
+	if len(envelope.Command) < 2 || envelope.Command[0] != vpnAuthPath || envelope.Command[1] != "--protocol-stdin" {
+		t.Fatalf("driver command = %v, want [%s --protocol-stdin]", envelope.Command, vpnAuthPath)
+	}
+	if envelope.Request.Credentials.Username != "alice" || envelope.Request.Credentials.Password != "secret" || envelope.Request.Credentials.TOTPSecret != "totp" {
+		t.Fatalf("request credentials mismatch: %+v", envelope.Request.Credentials)
 	}
 }
 
 func TestAuthenticateWithVPNAuthURLReportsJSONErrorOutput(t *testing.T) {
 	toolDir := t.TempDir()
 	vpnAuthPath := filepath.Join(toolDir, "vpn-auth")
-	script := "#!/bin/sh\nprintf '%s\\n' '{\"error\":\"blank WebView page persisted for isso.example.com\"}'\nexit 1\n"
+	script := "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"protocol\":\"wave-tun-auth-provider/v1\",\"ok\":false,\"error_code\":\"BLANK_PAGE\",\"error\":\"blank WebView page persisted for isso.example.com\"}'\nexit 1\n"
 	if err := os.WriteFile(vpnAuthPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("WriteFile(vpn-auth) error = %v", err)
 	}
@@ -1437,23 +1459,28 @@ func TestAuthenticateWithVPNAuthURLReportsJSONErrorOutput(t *testing.T) {
 	if err == nil {
 		t.Fatal("authenticateWithVPNAuthURL() error = nil, want vpn-auth JSON error")
 	}
-	if !strings.Contains(err.Error(), "blank WebView page persisted for isso.example.com") {
-		t.Fatalf("authenticateWithVPNAuthURL() error = %v, want JSON error message", err)
+	if !IsAuthDriverRefusal(err, CodeAuthDriverFailed) || !strings.Contains(err.Error(), "blank WebView page persisted for isso.example.com") {
+		t.Fatalf("authenticateWithVPNAuthURL() error = %v, want AUTH_DRIVER_FAILED with message", err)
 	}
 }
 
-func TestAuthenticateWithVPNAuthURLPassesManualOTPStdinFlag(t *testing.T) {
+func TestAuthenticateWithVPNAuthURLPassesCredentialsViaStdinNotArgv(t *testing.T) {
 	toolDir := t.TempDir()
 	vpnAuthPath := filepath.Join(toolDir, "vpn-auth")
 	script := `#!/bin/sh
-case " $* " in
-  *" --manual-otp-stdin "*) ;;
-  *) echo "missing manual flag: $*" >&2; exit 2 ;;
+if [ "$1" != "--protocol-stdin" ] || [ "$#" -ne 1 ]; then
+  echo "unexpected argv: $*" >&2
+  exit 2
+fi
+body=$(cat)
+case "$body" in
+  *'"username":"alice"'*'"password":"secret"'*'"manual_otp_stdin":true'*) ;;
+  *) echo "stdin missing fields: $body" >&2; exit 2 ;;
 esac
-case " $* " in
-  *" --totp-secret "*) echo "unexpected totp flag: $*" >&2; exit 2 ;;
+case "$body" in
+  *'"totp_secret"'*) echo "unexpected totp_secret in stdin" >&2; exit 2 ;;
 esac
-printf '%s\n' '{"cookie":"token","host":"vpn-gw2.corp.example"}'
+printf '%s\n' '{"protocol":"wave-tun-auth-provider/v1","ok":true,"kind":"sso_token","token":"token","host":"vpn-gw2.corp.example"}'
 `
 	if err := os.WriteFile(vpnAuthPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("WriteFile(vpn-auth) error = %v", err)
@@ -1486,7 +1513,7 @@ printf '%s\n' '{"cookie":"token","host":"vpn-gw2.corp.example"}'
 func TestAuthenticateWithVPNAuthURLReportsEmptyStdout(t *testing.T) {
 	toolDir := t.TempDir()
 	vpnAuthPath := filepath.Join(toolDir, "vpn-auth")
-	if err := os.WriteFile(vpnAuthPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := os.WriteFile(vpnAuthPath, []byte("#!/bin/sh\ncat >/dev/null\nexit 0\n"), 0o755); err != nil {
 		t.Fatalf("WriteFile(vpn-auth) error = %v", err)
 	}
 
@@ -1505,8 +1532,8 @@ func TestAuthenticateWithVPNAuthURLReportsEmptyStdout(t *testing.T) {
 	if err == nil {
 		t.Fatal("authenticateWithVPNAuthURL() error = nil, want empty stdout error")
 	}
-	if !strings.Contains(err.Error(), "vpn-auth returned no JSON on stdout") {
-		t.Fatalf("authenticateWithVPNAuthURL() error = %v, want empty stdout message", err)
+	if !IsAuthDriverRefusal(err, CodeAuthDriverInvalidResponse) || !strings.Contains(err.Error(), "empty stdout") {
+		t.Fatalf("authenticateWithVPNAuthURL() error = %v, want AUTH_DRIVER_INVALID_RESPONSE empty stdout", err)
 	}
 }
 

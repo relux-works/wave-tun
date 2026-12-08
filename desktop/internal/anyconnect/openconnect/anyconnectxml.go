@@ -48,12 +48,34 @@ type anyConnectProfileXML struct {
 }
 
 func DefaultProfileSearchPaths(homeDir string) []string {
-	paths := []string{
+	_ = homeDir
+	return []string{
 		"/opt/cisco/secureclient/vpn/profile",
 		"/opt/cisco/anyconnect/profile",
 	}
-	if homeDir != "" {
-		paths = append(paths, filepath.Join(homeDir, "Downloads", "cisco-anyconnect-profiles", "profiles"))
+}
+
+// ProfileSearchPaths returns system profile directories followed by any
+// explicitly configured scan directories (expanding leading "~/" against homeDir).
+func ProfileSearchPaths(homeDir string, configured []string) []string {
+	paths := DefaultProfileSearchPaths(homeDir)
+	seen := map[string]struct{}{}
+	for _, p := range paths {
+		seen[p] = struct{}{}
+	}
+	for _, raw := range configured {
+		dir := strings.TrimSpace(raw)
+		if dir == "" {
+			continue
+		}
+		if strings.HasPrefix(dir, "~/") && strings.TrimSpace(homeDir) != "" {
+			dir = filepath.Join(homeDir, strings.TrimPrefix(dir, "~/"))
+		}
+		if _, ok := seen[dir]; ok {
+			continue
+		}
+		seen[dir] = struct{}{}
+		paths = append(paths, dir)
 	}
 	return paths
 }

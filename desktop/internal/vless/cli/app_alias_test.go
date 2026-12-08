@@ -208,7 +208,7 @@ func TestStartOptionsRejectFlagAndPositionalServer(t *testing.T) {
 	var stderr bytes.Buffer
 	app := New(&stdout, &stderr)
 
-	_, exitCode, err := app.parseStartOptions("start", []string{"--server", "dance", "fortinetz"}, false)
+	_, exitCode, err := app.parseStartOptions("start", []string{"--server", "dance", "provider-b"}, false)
 	if err == nil {
 		t.Fatal("parseStartOptions() error = nil, want conflict")
 	}
@@ -243,7 +243,7 @@ func TestStopTargetsIncludeAllServerCacheDirsWhenNoServerSelected(t *testing.T) 
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(`{
   "current": {
-    "server": "fortinetz",
+    "server": "provider-b",
     "profile": "nl"
   },
   "servers": {
@@ -256,10 +256,10 @@ func TestStopTargetsIncludeAllServerCacheDirsWhenNoServerSelected(t *testing.T) 
         "default": {"selector": "Sweden"}
       }
     },
-    "fortinetz": {
-      "source": {"mode": "proxy", "url": "https://example.com/fortinetz"},
-      "cache_dir": "/tmp/vless-fortinetz",
-      "artifacts": {"singbox_config_path": "/tmp/fortinetz.json"},
+    "provider-b": {
+      "source": {"mode": "proxy", "url": "https://example.com/provider-b"},
+      "cache_dir": "/tmp/vless-provider-b",
+      "artifacts": {"singbox_config_path": "/tmp/provider-b.json"},
       "engine": {"type": "sing-box"},
       "profiles": {
         "nl": {"selector": "Netherlands"},
@@ -299,7 +299,7 @@ func TestStopTargetsIncludeAllServerCacheDirsWhenNoServerSelected(t *testing.T) 
 	for _, target := range targets {
 		cacheDirs[target.cacheDir] = true
 	}
-	for _, want := range []string{"/tmp/vless-dance", "/tmp/vless-fortinetz", "/tmp/vless-freedom"} {
+	for _, want := range []string{"/tmp/vless-dance", "/tmp/vless-provider-b", "/tmp/vless-freedom"} {
 		if !cacheDirs[want] {
 			t.Fatalf("cacheDirs missing %q: %v", want, cacheDirs)
 		}
@@ -331,7 +331,7 @@ func TestReconnectStopsAllConfiguredSessionCacheDirs(t *testing.T) {
 	for _, cacheDir := range stoppedCacheDirs {
 		cacheDirs[cacheDir] = true
 	}
-	for _, want := range []string{"/tmp/vless-dance", "/tmp/vless-fortinetz", "/tmp/vless-freedom"} {
+	for _, want := range []string{"/tmp/vless-dance", "/tmp/vless-provider-b", "/tmp/vless-freedom"} {
 		if !cacheDirs[want] {
 			t.Fatalf("stopped cache dirs missing %q: %v", want, stoppedCacheDirs)
 		}
@@ -444,11 +444,11 @@ func TestDiagnoseConfigAllowsServerOnlyMultiProfileSelection(t *testing.T) {
 	var stderr bytes.Buffer
 	app := New(&stdout, &stderr)
 
-	exitCode := app.Run([]string{"diagnose", "config", "--config", path, "fortinetz"})
+	exitCode := app.Run([]string{"diagnose", "config", "--config", path, "provider-b"})
 	if exitCode != 0 {
 		t.Fatalf("Run(diagnose config) exitCode = %d, want 0, stderr=%s", exitCode, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "server: fortinetz") {
+	if !strings.Contains(stdout.String(), "server: provider-b") {
 		t.Fatalf("stdout = %q, want selected server", stdout.String())
 	}
 	if strings.Contains(stdout.String(), "config_profile:") {
@@ -465,11 +465,11 @@ func TestRefreshAllowsServerOnlyMultiProfileSelection(t *testing.T) {
 	var stderr bytes.Buffer
 	app := New(&stdout, &stderr)
 
-	exitCode := app.Run([]string{"refresh", "--config", path, "fortinetz"})
+	exitCode := app.Run([]string{"refresh", "--config", path, "provider-b"})
 	if exitCode != 0 {
 		t.Fatalf("Run(refresh) exitCode = %d, want 0, stderr=%s", exitCode, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "server: fortinetz") {
+	if !strings.Contains(stdout.String(), "server: provider-b") {
 		t.Fatalf("stdout = %q, want selected server", stdout.String())
 	}
 	if !strings.Contains(stdout.String(), "refreshed 1 profile(s)") {
@@ -486,14 +486,14 @@ func TestListAllowsServerOnlyMultiProfileSelection(t *testing.T) {
 	var stderr bytes.Buffer
 	app := New(&stdout, &stderr)
 
-	exitCode := app.Run([]string{"list", "--refresh", "--config", path, "fortinetz"})
+	exitCode := app.Run([]string{"list", "--refresh", "--config", path, "provider-b"})
 	if exitCode != 0 {
 		t.Fatalf("Run(list) exitCode = %d, want 0, stderr=%s", exitCode, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "server: fortinetz") {
+	if !strings.Contains(stdout.String(), "server: provider-b") {
 		t.Fatalf("stdout = %q, want selected server", stdout.String())
 	}
-	if !strings.Contains(stdout.String(), "fortinetz-nl") {
+	if !strings.Contains(stdout.String(), "provider-b-nl") {
 		t.Fatalf("stdout = %q, want refreshed direct profile", stdout.String())
 	}
 }
@@ -507,11 +507,11 @@ func TestStatusAllowsServerOnlyMultiProfileSelection(t *testing.T) {
 	var stderr bytes.Buffer
 	app := New(&stdout, &stderr)
 
-	exitCode := app.Run([]string{"status", "--config", path, "fortinetz"})
+	exitCode := app.Run([]string{"status", "--config", path, "provider-b"})
 	if exitCode != 0 {
 		t.Fatalf("Run(status) exitCode = %d, want 0, stderr=%s", exitCode, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "server: fortinetz") {
+	if !strings.Contains(stdout.String(), "server: provider-b") {
 		t.Fatalf("stdout = %q, want selected server", stdout.String())
 	}
 	if strings.Contains(stdout.String(), "config_profile:") {
@@ -528,18 +528,18 @@ func TestStartReportsAvailableProfilesWhenConfigAliasSelectorMissesAfterRefresh(
 	var stderr bytes.Buffer
 	app := New(&stdout, &stderr)
 
-	exitCode := app.Run([]string{"start", "--config", path, "fortinetz", "nl"})
+	exitCode := app.Run([]string{"start", "--config", path, "provider-b", "nl"})
 	if exitCode != 1 {
 		t.Fatalf("Run(start) exitCode = %d, want 1", exitCode)
 	}
 	got := stderr.String()
 	for _, want := range []string{
-		`configured profile "nl" for server "fortinetz" did not match any refreshed subscription profile`,
+		`configured profile "nl" for server "provider-b" did not match any refreshed subscription profile`,
 		"selector: Netherlands",
 		"available profiles:",
-		"fortinetz-nl",
-		`update config: servers.fortinetz.profiles.nl.selector`,
-		"or run: vless-tun list fortinetz",
+		"provider-b-nl",
+		`update config: servers.provider-b.profiles.nl.selector`,
+		"or run: vless-tun list provider-b",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("stderr = %q, want %q", got, want)
@@ -587,7 +587,7 @@ func TestSetCurrentAcceptsSlashAliasAndStoresConfiguredNames(t *testing.T) {
 	path := writeCLISelectionConfig(t)
 
 	var stdout, stderr bytes.Buffer
-	exitCode := New(&stdout, &stderr).Run([]string{"set-current", "--config", path, "fortinetz/nl"})
+	exitCode := New(&stdout, &stderr).Run([]string{"set-current", "--config", path, "provider-b/nl"})
 	if exitCode != 0 {
 		t.Fatalf("Run(set-current) exitCode = %d, want 0, stderr=%s", exitCode, stderr.String())
 	}
@@ -596,7 +596,7 @@ func TestSetCurrentAcceptsSlashAliasAndStoresConfiguredNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile() error = %v", err)
 	}
-	for _, want := range []string{`"server": "fortinetz"`, `"profile": "nl"`} {
+	for _, want := range []string{`"server": "provider-b"`, `"profile": "nl"`} {
 		if !strings.Contains(string(raw), want) {
 			t.Fatalf("config = %s, want %s", raw, want)
 		}
@@ -612,7 +612,7 @@ func TestSetCurrentRequiresProfileForMultiProfileServer(t *testing.T) {
 	var stderr bytes.Buffer
 	app := New(&stdout, &stderr)
 
-	exitCode := app.Run([]string{"set-current", "--config", path, "fortinetz"})
+	exitCode := app.Run([]string{"set-current", "--config", path, "provider-b"})
 	if exitCode != 1 {
 		t.Fatalf("Run(set-current) exitCode = %d, want 1", exitCode)
 	}
@@ -652,7 +652,7 @@ func writeCLISelectionConfig(t *testing.T) string {
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(`{
   "current": {
-    "server": "fortinetz",
+    "server": "provider-b",
     "profile": "nl"
   },
   "servers": {
@@ -665,10 +665,10 @@ func writeCLISelectionConfig(t *testing.T) string {
         "default": {"selector": "Sweden"}
       }
     },
-    "fortinetz": {
-      "source": {"mode": "proxy", "url": "https://example.com/fortinetz"},
-      "cache_dir": "/tmp/vless-fortinetz",
-      "artifacts": {"singbox_config_path": "/tmp/fortinetz.json"},
+    "provider-b": {
+      "source": {"mode": "proxy", "url": "https://example.com/provider-b"},
+      "cache_dir": "/tmp/vless-provider-b",
+      "artifacts": {"singbox_config_path": "/tmp/provider-b.json"},
       "engine": {"type": "sing-box"},
       "profiles": {
         "nl": {"selector": "Netherlands"},
@@ -704,9 +704,9 @@ func writeServerLevelMultiProfileConfig(t *testing.T) string {
 	root := t.TempDir()
 	path := filepath.Join(root, "config.json")
 	danceCache := filepath.Join(root, "dance-cache")
-	fortinetzCache := filepath.Join(root, "fortinetz-cache")
+	providerBCache := filepath.Join(root, "provider-b-cache")
 	danceConfig := filepath.Join(root, "dance.json")
-	fortinetzConfig := filepath.Join(root, "fortinetz.json")
+	providerBConfig := filepath.Join(root, "provider-b.json")
 	if err := os.WriteFile(path, []byte(`{
   "current": {
     "server": "dance",
@@ -722,10 +722,10 @@ func writeServerLevelMultiProfileConfig(t *testing.T) string {
         "default": {"selector": "dance"}
       }
     },
-    "fortinetz": {
-      "source": {"mode": "direct", "url": "vless://00000000-0000-0000-0000-000000000002@fortinetz.example.com:443?type=tcp&security=reality&pbk=abc&fp=chrome&sni=fortinetz.example.com&sid=1#fortinetz-nl"},
-      "cache_dir": "`+fortinetzCache+`",
-      "artifacts": {"singbox_config_path": "`+fortinetzConfig+`"},
+    "provider-b": {
+      "source": {"mode": "direct", "url": "vless://00000000-0000-0000-0000-000000000002@provider-b.example.com:443?type=tcp&security=reality&pbk=abc&fp=chrome&sni=provider-b.example.com&sid=1#provider-b-nl"},
+      "cache_dir": "`+providerBCache+`",
+      "artifacts": {"singbox_config_path": "`+providerBConfig+`"},
       "engine": {"type": "sing-box"},
       "profiles": {
         "nl": {"selector": "Netherlands"},

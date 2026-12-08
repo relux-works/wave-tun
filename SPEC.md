@@ -4,7 +4,7 @@
 
 ## Problem
 
-`v2RayTun` accepts the DanceVPN subscription and connects successfully, but the local `Routing` feature was not enough to produce a real `.ru` bypass on this Mac. The replacement path needs to keep the subscription convenience while moving tunnel behavior into a controllable stack.
+`v2RayTun` accepts the VLESS subscription and connects successfully, but the local `Routing` feature was not enough to produce a real `.ru` bypass on this Mac. The replacement path needs to keep the subscription convenience while moving tunnel behavior into a controllable stack.
 
 At the same time, the repo now also needs a companion `openconnect-tun` CLI for Cisco AnyConnect / ASA profile inspection so corporate split-routing and bypass planning can live next to the VLESS flow instead of in scattered shell scripts and old experiments.
 
@@ -93,7 +93,7 @@ Build local CLIs and agent guidance that can:
 - `refresh`: fetch and cache subscription
 - `list`: inspect cached profiles for the selected configured server
 - `set-current`: persist only local `current.server` and `current.profile` aliases; accept both `server alias` and `server/alias`; profile may be omitted when the selected server has a `default` profile or exactly one profile
-- `run`: refresh the selected configured server subscription before rendering by default, start the selected `vless-tun` runtime engine in the background, and persist session metadata; provider/profile shortcuts such as `start dance`, `start freedom`, and `start fortinetz nl` override the default config selection, while `--refresh=false` is the explicit cached fallback for offline starts and a transient fetch failure (network error, HTTP 5xx or 429) falls back to the cached snapshot automatically with a warning (4xx and parse failures never do); if the selected config profile alias no longer matches any refreshed subscription profile, fail before rendering or startup with the available profile list and a config update hint
+- `run`: refresh the selected configured server subscription before rendering by default, start the selected `vless-tun` runtime engine in the background, and persist session metadata; provider/profile shortcuts such as `start provider-a`, `start provider-xray`, and `start provider-b nl` override the default config selection, while `--refresh=false` is the explicit cached fallback for offline starts and a transient fetch failure (network error, HTTP 5xx or 429) falls back to the cached snapshot automatically with a warning (4xx and parse failures never do); if the selected config profile alias no longer matches any refreshed subscription profile, fail before rendering or startup with the available profile list and a config update hint
 - before starting configured engine sidecars, `run`/`start` must clean stale sidecar processes only when they match the configured sidecar executable/name and generated sidecar config path; cleanup must not use broad process-name kills
 - `reconnect`: refresh local state and render the selected profile first, then stop recorded `vless-tun` sessions across configured server cache directories and start the selected profile in one command; a preparation failure leaves running sessions untouched
 - `status`: show local runtime state, selected engine, sidecars, launch backend, cached selection, configured bypasses, and stable-alias resolution from session metadata/current snapshot; default status must not fetch or probe, while explicit `--refresh` may fetch and may probe only when no configured VLESS session is running

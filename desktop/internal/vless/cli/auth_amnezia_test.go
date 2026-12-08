@@ -362,7 +362,7 @@ func TestAmneziaOfflineCLIWorkflow(t *testing.T) {
 		return a, nil
 	}
 	t.Cleanup(func() { profileProbeDialContext = previousDial })
-	t.Setenv("DANCEVPN_SUBSCRIPTION_URL", "https://example.invalid/ambient-secret")
+	t.Setenv("WAVE_TUN_SUBSCRIPTION_URL", "https://example.invalid/ambient-secret")
 	path, cfg := setupAmneziaConfig(t)
 	loaded, err := config.Load(path)
 	if err != nil {

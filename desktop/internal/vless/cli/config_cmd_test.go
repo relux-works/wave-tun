@@ -178,10 +178,10 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 		t.Fatalf("batch failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 
-	// Verify routing rule blocks secret-ai.example on fortinetz/tr, allows on amnezia/us
-	code, out, errOut = run("wave-tun", "config", "eval", "api.secret-ai.example", "--tunnel", "fortinetz/tr", "--config", cfgPath, "--json")
+	// Verify routing rule blocks secret-ai.example on provider-b/tr, allows on amnezia/us
+	code, out, errOut = run("wave-tun", "config", "eval", "api.secret-ai.example", "--tunnel", "provider-b/tr", "--config", cfgPath, "--json")
 	if code != 0 || !strings.Contains(out, `"action": "reject"`) {
-		t.Fatalf("expected reject on fortinetz/tr: code=%d out=%s err=%s", code, out, errOut)
+		t.Fatalf("expected reject on provider-b/tr: code=%d out=%s err=%s", code, out, errOut)
 	}
 	code, out, errOut = run("wave-tun", "config", "eval", "api.secret-ai.example", "--tunnel", "amnezia/us", "--config", cfgPath, "--json")
 	if code != 0 || !strings.Contains(out, `"action": "proxy"`) {

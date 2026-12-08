@@ -499,18 +499,18 @@ func TestEffectiveServerProfileMergesRoutingBypasses(t *testing.T) {
 
 	cfg := Default()
 	cfg.Current = &CurrentConfig{
-		Server:  "fortinetz",
+		Server:  "provider-b",
 		Profile: "de",
 	}
 	cfg.Servers = map[string]ServerConfig{
-		"fortinetz": {
+		"provider-b": {
 			Source: SourceConfig{
 				Mode: SourceModeProxy,
-				URL:  "https://example.com/fortinetz",
+				URL:  "https://example.com/provider-b",
 			},
-			CacheDir: "/tmp/fortinetz-cache",
+			CacheDir: "/tmp/provider-b-cache",
 			Artifacts: &ArtifactsConfig{
-				SingboxConfigPath: "/tmp/fortinetz.json",
+				SingboxConfigPath: "/tmp/provider-b.json",
 			},
 			Routing: &RoutingConfig{
 				BypassSuffixes: []string{".ru", ".server.example"},
@@ -536,19 +536,19 @@ func TestEffectiveServerProfileMergesRoutingBypasses(t *testing.T) {
 	if !selection.UsesServerModel {
 		t.Fatal("UsesServerModel = false, want true")
 	}
-	if got, want := selection.Server, "fortinetz"; got != want {
+	if got, want := selection.Server, "provider-b"; got != want {
 		t.Fatalf("selection.Server = %q, want %q", got, want)
 	}
 	if got, want := selection.Profile, "de"; got != want {
 		t.Fatalf("selection.Profile = %q, want %q", got, want)
 	}
-	if got, want := effective.SourceURL(), "https://example.com/fortinetz"; got != want {
+	if got, want := effective.SourceURL(), "https://example.com/provider-b"; got != want {
 		t.Fatalf("SourceURL() = %q, want %q", got, want)
 	}
-	if got, want := effective.CacheDir, "/tmp/fortinetz-cache"; got != want {
+	if got, want := effective.CacheDir, "/tmp/provider-b-cache"; got != want {
 		t.Fatalf("CacheDir = %q, want %q", got, want)
 	}
-	if got, want := effective.SingboxConfigPath(), "/tmp/fortinetz.json"; got != want {
+	if got, want := effective.SingboxConfigPath(), "/tmp/provider-b.json"; got != want {
 		t.Fatalf("SingboxConfigPath() = %q, want %q", got, want)
 	}
 	if got, want := effective.DefaultProfileSelector(), "Germany"; got != want {
@@ -742,7 +742,7 @@ func TestEffectiveServerOverrideDoesNotReuseCurrentProfileFromDifferentServer(t 
 
 	cfg := Default()
 	cfg.Current = &CurrentConfig{
-		Server:  "fortinetz",
+		Server:  "provider-b",
 		Profile: "nl",
 	}
 	cfg.Servers = map[string]ServerConfig{
@@ -761,14 +761,14 @@ func TestEffectiveServerOverrideDoesNotReuseCurrentProfileFromDifferentServer(t 
 				},
 			},
 		},
-		"fortinetz": {
+		"provider-b": {
 			Source: SourceConfig{
 				Mode: SourceModeProxy,
-				URL:  "https://example.com/fortinetz",
+				URL:  "https://example.com/provider-b",
 			},
-			CacheDir: "/tmp/fortinetz-cache",
+			CacheDir: "/tmp/provider-b-cache",
 			Artifacts: &ArtifactsConfig{
-				SingboxConfigPath: "/tmp/fortinetz.json",
+				SingboxConfigPath: "/tmp/provider-b.json",
 			},
 			Profiles: map[string]ProfileConfig{
 				"nl": {
@@ -877,7 +877,7 @@ func TestEffectiveServerOverrideRequiresProfileForMultiProfileByDefault(t *testi
 
 	cfg := multiProfileServerSelectionConfig()
 
-	_, _, err := cfg.Effective(SelectionOptions{Server: "fortinetz"})
+	_, _, err := cfg.Effective(SelectionOptions{Server: "provider-b"})
 	if err == nil {
 		t.Fatal("Effective() error = nil, want profile requirement")
 	}
@@ -892,22 +892,22 @@ func TestEffectiveServerOverrideAllowsMissingProfileForServerLevelCommands(t *te
 	cfg := multiProfileServerSelectionConfig()
 
 	effective, selection, err := cfg.Effective(SelectionOptions{
-		Server:              "fortinetz",
+		Server:              "provider-b",
 		AllowMissingProfile: true,
 	})
 	if err != nil {
 		t.Fatalf("Effective() error = %v", err)
 	}
-	if got, want := selection.Server, "fortinetz"; got != want {
+	if got, want := selection.Server, "provider-b"; got != want {
 		t.Fatalf("selection.Server = %q, want %q", got, want)
 	}
 	if selection.Profile != "" {
 		t.Fatalf("selection.Profile = %q, want empty profile for server-level selection", selection.Profile)
 	}
-	if got, want := effective.CacheDir, "/tmp/fortinetz-cache"; got != want {
+	if got, want := effective.CacheDir, "/tmp/provider-b-cache"; got != want {
 		t.Fatalf("CacheDir = %q, want %q", got, want)
 	}
-	if got, want := effective.SingboxConfigPath(), "/tmp/fortinetz.json"; got != want {
+	if got, want := effective.SingboxConfigPath(), "/tmp/provider-b.json"; got != want {
 		t.Fatalf("SingboxConfigPath() = %q, want %q", got, want)
 	}
 	if got := effective.DefaultProfileSelector(); got != "" {
@@ -1007,7 +1007,7 @@ func TestSetCurrentRequiresProfileForMultiProfileServer(t *testing.T) {
 
 	path := writeSetCurrentConfig(t)
 
-	_, _, _, err := SetCurrent(path, SelectionOptions{Server: "fortinetz"})
+	_, _, _, err := SetCurrent(path, SelectionOptions{Server: "provider-b"})
 	if err == nil {
 		t.Fatal("SetCurrent() error = nil, want profile required")
 	}
@@ -1021,11 +1021,11 @@ func TestSetCurrentStoresExplicitProfile(t *testing.T) {
 
 	path := writeSetCurrentConfig(t)
 
-	_, selection, _, err := SetCurrent(path, SelectionOptions{Server: "fortinetz", Profile: "de"})
+	_, selection, _, err := SetCurrent(path, SelectionOptions{Server: "provider-b", Profile: "de"})
 	if err != nil {
 		t.Fatalf("SetCurrent() error = %v", err)
 	}
-	if got, want := selection.Server, "fortinetz"; got != want {
+	if got, want := selection.Server, "provider-b"; got != want {
 		t.Fatalf("selection.Server = %q, want %q", got, want)
 	}
 	if got, want := selection.Profile, "de"; got != want {
@@ -1055,7 +1055,7 @@ func writeSetCurrentConfig(t *testing.T) string {
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(`{
   "current": {
-    "server": "fortinetz",
+    "server": "provider-b",
     "profile": "nl"
   },
   "servers": {
@@ -1068,10 +1068,10 @@ func writeSetCurrentConfig(t *testing.T) string {
         "default": {"selector": "Sweden"}
       }
     },
-    "fortinetz": {
-      "source": {"mode": "proxy", "url": "https://example.com/fortinetz"},
-      "cache_dir": "/tmp/vless-fortinetz",
-      "artifacts": {"singbox_config_path": "/tmp/fortinetz.json"},
+    "provider-b": {
+      "source": {"mode": "proxy", "url": "https://example.com/provider-b"},
+      "cache_dir": "/tmp/vless-provider-b",
+      "artifacts": {"singbox_config_path": "/tmp/provider-b.json"},
       "engine": {"type": "sing-box"},
       "profiles": {
         "nl": {"selector": "Netherlands"},
@@ -1126,14 +1126,14 @@ func multiProfileServerSelectionConfig() ProjectConfig {
 				},
 			},
 		},
-		"fortinetz": {
+		"provider-b": {
 			Source: SourceConfig{
 				Mode: SourceModeProxy,
-				URL:  "https://example.com/fortinetz",
+				URL:  "https://example.com/provider-b",
 			},
-			CacheDir: "/tmp/fortinetz-cache",
+			CacheDir: "/tmp/provider-b-cache",
 			Artifacts: &ArtifactsConfig{
-				SingboxConfigPath: "/tmp/fortinetz.json",
+				SingboxConfigPath: "/tmp/provider-b.json",
 			},
 			Engine: &EngineConfig{
 				Type: EngineSingbox,
@@ -1571,4 +1571,62 @@ func TestConfigXHTTPTransportAllowedOnXrayRefusedOnSingbox(t *testing.T) {
 			t.Fatalf("effective.Validate() error = %v, want sing-box xhttp refusal pointing to engine.type=\"xray\"", err)
 		}
 	})
+}
+
+func TestConfigOpenConnectProtocolCSDAndAuthDriverValidation(t *testing.T) {
+	t.Parallel()
+
+	base := func(ocJSON string) string {
+		return `{
+  "current": {"server": "corp", "profile": "outside"},
+  "servers": {
+    "corp": {
+      "engine": {"type": "openconnect"},
+      "source": {"mode": "openconnect"},
+      "openconnect": ` + ocJSON + `,
+      "profiles": {"outside": {"openconnect": {"name": "Outside"}}}
+    }
+  },
+  "network": {"mode": "tun", "tun": {"interface_name": "utun233", "addresses": ["172.19.0.1/30"]}},
+  "dns": {"proxy_resolver": {"address": "1.1.1.1", "port": 853, "tls_server_name": "cloudflare-dns.com"}}
+}`
+	}
+
+	for _, tc := range []struct {
+		name string
+		oc   string
+		ok   bool
+	}{
+		{"defaults_backward_compat", `{"server_url": "https://vpn.corp.example/outside"}`, true},
+		{"gp_disabled_csd_full_session", `{"server_url": "https://vpn.corp.example", "protocol": "gp", "csd": {"mode": "disabled"}, "profile_scan_dirs": ["./profiles"], "auth": {"driver": {"name": "custom", "command": "./driver.py", "mode": "full_session", "timeout": "30s"}}}`, true},
+		{"wrapper_csd_valid", `{"server_url": "https://vpn.corp.example", "csd": {"mode": "wrapper", "wrapper": "./csd.sh"}}`, true},
+		{"disallowed_protocol", `{"server_url": "https://vpn.corp.example", "protocol": "wireguard"}`, false},
+		{"wrapper_csd_missing_path", `{"server_url": "https://vpn.corp.example", "csd": {"mode": "wrapper"}}`, false},
+		{"invalid_csd_mode", `{"server_url": "https://vpn.corp.example", "csd": {"mode": "bogus"}}`, false},
+		{"driver_timeout_too_low", `{"server_url": "https://vpn.corp.example", "auth": {"driver": {"timeout": "1s"}}}`, false},
+		{"driver_timeout_too_high", `{"server_url": "https://vpn.corp.example", "auth": {"driver": {"timeout": "30m"}}}`, false},
+		{"driver_invalid_mode", `{"server_url": "https://vpn.corp.example", "auth": {"driver": {"mode": "daemon"}}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			p := filepath.Join(dir, "config.json")
+			if err := os.WriteFile(p, []byte(base(tc.oc)), 0o644); err != nil {
+				t.Fatalf("WriteFile() error = %v", err)
+			}
+			cfg, err := Load(p)
+			if (err == nil) != tc.ok {
+				t.Fatalf("Load(%s) err = %v, want ok=%v", tc.name, err, tc.ok)
+			}
+			if tc.name == "gp_disabled_csd_full_session" && err == nil {
+				oc := cfg.Servers["corp"].OpenConnect
+				if oc.Auth.Driver.Command != filepath.Join(dir, "driver.py") {
+					t.Fatalf("driver command not resolved relative to config dir: %q", oc.Auth.Driver.Command)
+				}
+				if len(oc.ProfileScanDirs) != 1 || oc.ProfileScanDirs[0] != filepath.Join(dir, "profiles") {
+					t.Fatalf("profile_scan_dirs not resolved: %v", oc.ProfileScanDirs)
+				}
+			}
+		})
+	}
 }

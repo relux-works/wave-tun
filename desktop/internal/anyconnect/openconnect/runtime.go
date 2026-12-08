@@ -114,6 +114,9 @@ type ClientMimicry struct {
 type ConnectOptions struct {
 	GatewayIPs          []string
 	Server              string
+	Protocol            string
+	CSD                 openconnectcfg.CSDConfig
+	AuthDriver          openconnectcfg.AuthDriverConfig
 	Profile             string
 	Auth                string
 	Mode                string
@@ -175,6 +178,7 @@ type authResult struct {
 	ConnectURL  string `json:"connect_url"`
 	Fingerprint string `json:"fingerprint"`
 	Resolve     string `json:"resolve"`
+	Protocol    string `json:"protocol,omitempty"`
 }
 
 type authHelperSpec struct {
@@ -246,6 +250,17 @@ type nativeCSDConfig struct {
 }
 
 func Connect(options ConnectOptions) (ConnectResult, error) {
+	if err := openconnectcfg.ValidateProtocol(options.Protocol); err != nil {
+		return ConnectResult{}, err
+	}
+	if err := options.CSD.Validate(); err != nil {
+		return ConnectResult{}, err
+	}
+	if err := options.AuthDriver.Validate(); err != nil {
+		return ConnectResult{}, err
+	}
+	protocol := openconnectcfg.NormalizeProtocol(options.Protocol)
+
 	ocPath, err := ResolveToolBinary("openconnect")
 	if err != nil {
 		return ConnectResult{}, fmt.Errorf("openconnect not found in PATH: %w", err)
@@ -311,7 +326,7 @@ func Connect(options ConnectOptions) (ConnectResult, error) {
 		if err != nil {
 			return ConnectResult{}, err
 		}
-		command := buildOpenConnectCommandPreview(ocPath, server, script, "", privilegedMode, options.ClientMimicry)
+		command := buildOpenConnectCommandPreviewWithProtocol(ocPath, server, protocol, script, "", privilegedMode, options.ClientMimicry)
 		return ConnectResult{
 			Server:         server,
 			Mode:           mode,
@@ -357,7 +372,7 @@ func Connect(options ConnectOptions) (ConnectResult, error) {
 	} else if strings.TrimSpace(wrappedScript) != "" {
 		scriptExec = wrappedScript
 	}
-	command := buildOpenConnectCommandPreview(ocPath, server, scriptExec, pidFilePath, privilegedMode, options.ClientMimicry)
+	command := buildOpenConnectCommandPreviewWithProtocol(ocPath, server, protocol, scriptExec, pidFilePath, privilegedMode, options.ClientMimicry)
 
 	current := CurrentSession{
 		GatewayIPs:     append([]string(nil), options.GatewayIPs...),
@@ -435,6 +450,9 @@ func Connect(options ConnectOptions) (ConnectResult, error) {
 		}
 		return ConnectResult{}, formatConnectError(err, logPath)
 	}
+	if strings.TrimSpace(auth.Protocol) == "" {
+		auth.Protocol = protocol
+	}
 	if err := rejectMatchingUntrackedOpenConnectSession(server); err != nil {
 		_ = ClearCurrent(cacheDir)
 		if !options.SuppressReconcile {
@@ -468,7 +486,7 @@ func Connect(options ConnectOptions) (ConnectResult, error) {
 			return ConnectResult{}, formatConnectError(sudoErr, logPath)
 		}
 		current.PrivilegedMode, current.HelperSocketPath = privilegedMode, ""
-		command = buildOpenConnectCommandPreview(ocPath, server, scriptExec, pidFilePath, privilegedMode, options.ClientMimicry)
+		command = buildOpenConnectCommandPreviewWithProtocol(ocPath, server, protocol, scriptExec, pidFilePath, privilegedMode, options.ClientMimicry)
 		current.Command = command
 		pid, iface, err = connectWithCookieOpenConnect(auth, ocPath, scriptExec, pidFilePath, logFile, privilegedMode, helperCfg, options.ClientMimicry)
 	}
@@ -1644,10 +1662,67 @@ class LooseVersion:
 `
 
 func authenticate(server string, options ConnectOptions, ocPath string, logWriter io.Writer, progressWriter io.Writer) (*authResult, error) {
+	if options.AuthDriver.EffectiveMode() == openconnectcfg.AuthDriverModeFullSession {
+		return authenticateWithFullSessionDriver(server, options, logWriter, progressWriter)
+	}
 	if normalizeAuthMode(options.Auth) == "aggregate" {
 		return authenticateWithSAML(server, options, ocPath, logWriter, progressWriter)
 	}
 	return authenticateWithOpenConnect(server, options, ocPath, logWriter, progressWriter)
+}
+
+func authenticateWithFullSessionDriver(server string, options ConnectOptions, logWriter io.Writer, progressWriter io.Writer) (*authResult, error) {
+	protocol := openconnectcfg.NormalizeProtocol(options.Protocol)
+	writeLogf(logWriter, "auth_backend: auth-driver full_session protocol=%s", protocol)
+	clientMimicry := cloneClientMimicry(options.ClientMimicry)
+	logClientMimicry(logWriter, clientMimicry)
+
+	serverURL := strings.TrimSpace(server)
+	if serverURL != "" && !strings.Contains(serverURL, "://") {
+		serverURL = "https://" + serverURL
+	}
+	req := AuthDriverRequest{
+		Protocol:      AuthDriverProtocolV1,
+		Mode:          openconnectcfg.AuthDriverModeFullSession,
+		ServerURL:     serverURL,
+		ProtocolName:  protocol,
+		ClientMimicry: authDriverClientMimicry(clientMimicry),
+		Credentials: AuthDriverCredentials{
+			Username:       options.Credentials.Username,
+			Password:       options.Credentials.Password,
+			TOTPSecret:     options.Credentials.TOTPSecret,
+			ManualOTPStdin: options.Credentials.ManualOTPStdin,
+		},
+		DriverConfig: options.AuthDriver.Config,
+	}
+
+	resp, err := RunAuthDriver(context.Background(), options.AuthDriver, req, logWriter, progressWriter)
+	if err != nil {
+		return nil, err
+	}
+
+	connectURL := serverURL
+	host := extractBaseHost(server, "")
+	if resp.Host != "" {
+		if strings.Contains(resp.Host, "://") {
+			connectURL = resp.Host
+			host = extractBaseHost(resp.Host, "")
+		} else {
+			host = resp.Host
+			connectURL = "https://" + resp.Host
+		}
+	}
+	result := &authResult{
+		Cookie:      resp.Cookie,
+		Host:        host,
+		ConnectURL:  connectURL,
+		Fingerprint: resp.ServerCert,
+		Resolve:     resolveOpenConnectResolve(connectURL),
+		Protocol:    protocol,
+	}
+	logAuthResult(logWriter, "auth_driver", result)
+	writeProgressf(progressWriter, "auth_stage: cookie_obtained")
+	return result, nil
 }
 
 func normalizeAuthMode(raw string) string {
@@ -1680,8 +1755,9 @@ type samlAuthState struct {
 }
 
 func authenticateWithSAML(server string, options ConnectOptions, ocPath string, logWriter io.Writer, progressWriter io.Writer) (*authResult, error) {
-	writeLogf(logWriter, "auth_backend: aggregate-auth + vpn-auth + native-csd")
-	if _, err := ResolveVPNAuthBinary(); err != nil {
+	csdMode := options.CSD.EffectiveMode()
+	writeLogf(logWriter, "auth_backend: aggregate-auth + auth-driver/v1 + csd=%s", csdMode)
+	if _, _, err := ResolveAuthDriver(options.AuthDriver); err != nil {
 		writeLogf(logWriter, "preflight_error: %v", err)
 		return nil, err
 	}
@@ -1698,43 +1774,49 @@ func authenticateWithSAML(server string, options ConnectOptions, ocPath string, 
 	scannedHostScanToken := ""
 	seenHostScanTokens := map[string]struct{}{}
 	deferredPostSSOHostScan := false
-	for hostScanPass := 0; hostScanPass < 4; hostScanPass++ {
-		if strings.TrimSpace(state.HostScanTicket) == "" || strings.TrimSpace(state.HostScanToken) == "" {
-			break
+	if csdMode == openconnectcfg.CSDModeDisabled {
+		if strings.TrimSpace(state.HostScanTicket) != "" || strings.TrimSpace(state.HostScanToken) != "" {
+			writeLogf(logWriter, "hostscan_csd_mode: disabled (skipping hostscan challenge)")
 		}
-		if _, seen := seenHostScanTokens[state.HostScanToken]; seen {
-			break
-		}
+	} else {
+		for hostScanPass := 0; hostScanPass < 4; hostScanPass++ {
+			if strings.TrimSpace(state.HostScanTicket) == "" || strings.TrimSpace(state.HostScanToken) == "" {
+				break
+			}
+			if _, seen := seenHostScanTokens[state.HostScanToken]; seen {
+				break
+			}
 
-		writeProgressf(progressWriter, "auth_stage: csd_hostscan")
-		if err := performHostScan(ocPath, state, logWriter); err != nil {
-			return nil, err
-		}
-		if err := waitForHostScan(state, logWriter); err != nil {
-			return nil, err
-		}
+			writeProgressf(progressWriter, "auth_stage: csd_hostscan")
+			if err := performHostScanWithConfig(ocPath, state, options.CSD, logWriter); err != nil {
+				return nil, err
+			}
+			if err := waitForHostScan(state, logWriter); err != nil {
+				return nil, err
+			}
 
-		scannedHostScanToken = state.HostScanToken
-		seenHostScanTokens[state.HostScanToken] = struct{}{}
+			scannedHostScanToken = state.HostScanToken
+			seenHostScanTokens[state.HostScanToken] = struct{}{}
 
-		stateGroupAccess := firstNonEmpty(state.GroupAccess, server)
-		refreshedState, err := fetchSAMLAuthStateWithJar(firstNonEmpty(state.RequestURL, state.ReplyURL, server), stateGroupAccess, state.CookieJar, clientProfile, clientMimicry, logWriter)
-		if err != nil {
-			return nil, err
-		}
-		refreshedState.CookieJar = state.CookieJar
-		if shouldPreferSSOAfterHostScan(stateGroupAccess, seenHostScanTokens, refreshedState) {
-			writeLogf(logWriter, "aggregate_auth_followup: auth-request after successful hostscan; deferring latest hostscan challenge until after sso")
+			stateGroupAccess := firstNonEmpty(state.GroupAccess, server)
+			refreshedState, err := fetchSAMLAuthStateWithJar(firstNonEmpty(state.RequestURL, state.ReplyURL, server), stateGroupAccess, state.CookieJar, clientProfile, clientMimicry, logWriter)
+			if err != nil {
+				return nil, err
+			}
+			refreshedState.CookieJar = state.CookieJar
+			if shouldPreferSSOAfterHostScan(stateGroupAccess, seenHostScanTokens, refreshedState) {
+				writeLogf(logWriter, "aggregate_auth_followup: auth-request after successful hostscan; deferring latest hostscan challenge until after sso")
+				state = refreshedState
+				deferredPostSSOHostScan = true
+				break
+			}
 			state = refreshedState
-			deferredPostSSOHostScan = true
-			break
 		}
-		state = refreshedState
-	}
-	if hasPendingHostScanChallenge(state, seenHostScanTokens) && !deferredPostSSOHostScan {
-		writeProgressf(progressWriter, "auth_stage: csd_hostscan_stuck")
-		writeLogf(logWriter, "auth_error: ASA kept issuing new host-scan challenges after %d successful passes; latest ticket=%s token=%s", len(seenHostScanTokens), state.HostScanTicket, state.HostScanToken)
-		return nil, fmt.Errorf("ASA kept issuing new host-scan challenges after %d successful passes; latest ticket=%s token=%s", len(seenHostScanTokens), state.HostScanTicket, state.HostScanToken)
+		if hasPendingHostScanChallenge(state, seenHostScanTokens) && !deferredPostSSOHostScan {
+			writeProgressf(progressWriter, "auth_stage: csd_hostscan_stuck")
+			writeLogf(logWriter, "auth_error: ASA kept issuing new host-scan challenges after %d successful passes; latest ticket=%s token=%s", len(seenHostScanTokens), state.HostScanTicket, state.HostScanToken)
+			return nil, fmt.Errorf("ASA kept issuing new host-scan challenges after %d successful passes; latest ticket=%s token=%s", len(seenHostScanTokens), state.HostScanTicket, state.HostScanToken)
+		}
 	}
 
 	if deferredPostSSOHostScan {
@@ -1753,14 +1835,14 @@ func authenticateWithSAML(server string, options ConnectOptions, ocPath string, 
 		writeLogf(logWriter, "aggregate_auth_browser_cookies_preset: %s", presetCookieNames)
 	}
 
-	browserAuth, err := authenticateWithVPNAuthURL(state.SSOLoginURL, options.Credentials, presetCookiesJSON, logWriter, progressWriter)
+	browserAuth, err := authenticateWithAuthDriverSSO(server, state.SSOLoginURL, options, presetCookiesJSON, logWriter, progressWriter)
 	if err != nil {
 		return nil, err
 	}
-	if deferredPostSSOHostScan {
+	if deferredPostSSOHostScan && csdMode != openconnectcfg.CSDModeDisabled {
 		writeLogf(logWriter, "aggregate_auth_followup: running deferred hostscan challenge after sso")
 		writeProgressf(progressWriter, "auth_stage: csd_hostscan")
-		if err := performHostScan(ocPath, state, logWriter); err != nil {
+		if err := performHostScanWithConfig(ocPath, state, options.CSD, logWriter); err != nil {
 			return nil, err
 		}
 		if err := waitForHostScan(state, logWriter); err != nil {
@@ -1779,6 +1861,7 @@ func authenticateWithSAML(server string, options ConnectOptions, ocPath string, 
 
 		result, err := completeSAMLAuth(state, server, currentBrowserAuth.Cookie, logWriter)
 		if err == nil {
+			result.Protocol = openconnectcfg.NormalizeProtocol(options.Protocol)
 			writeProgressf(progressWriter, "auth_stage: cookie_obtained")
 			return result, nil
 		}
@@ -1804,7 +1887,7 @@ func authenticateWithSAML(server string, options ConnectOptions, ocPath string, 
 			writeLogf(logWriter, "aggregate_auth_browser_cookies_preset: %s", presetCookieNames)
 		}
 		writeLogf(logWriter, "aggregate_auth_followup: auth-reply returned auth-request; repeating browser flow")
-		currentBrowserAuth, err = authenticateWithVPNAuthURL(state.SSOLoginURL, options.Credentials, presetCookiesJSON, logWriter, progressWriter)
+		currentBrowserAuth, err = authenticateWithAuthDriverSSO(server, state.SSOLoginURL, options, presetCookiesJSON, logWriter, progressWriter)
 		if err != nil {
 			return nil, err
 		}
@@ -1853,9 +1936,10 @@ func authenticateWithOpenConnect(server string, options ConnectOptions, ocPath s
 	clientProfile := aggregateAuthClientProfileForMimicry(detectAggregateAuthClientProfile(), clientMimicry)
 	localHostname := openConnectLocalHostname(clientProfile, clientMimicry)
 	logClientMimicry(logWriter, clientMimicry)
+	protocol := openconnectcfg.NormalizeProtocol(options.Protocol)
 	cmdArgs := appendOpenConnectClientIdentityArgs([]string{
 		"--authenticate",
-		"--protocol=anyconnect",
+		"--protocol=" + protocol,
 	}, clientProfile, localHostname, clientMimicry)
 	if strings.TrimSpace(os.Getenv("OPENCONNECT_TUN_DEBUG_HTTP")) == "1" {
 		cmdArgs = append(cmdArgs, "--verbose", "--verbose", "--verbose", "--dump-http-traffic")
@@ -1893,6 +1977,7 @@ func authenticateWithOpenConnect(server string, options ConnectOptions, ocPath s
 	if err != nil {
 		return nil, err
 	}
+	result.Protocol = protocol
 	logAuthResult(logWriter, "openconnect", result)
 	writeProgressf(progressWriter, "auth_stage: cookie_obtained")
 	return result, nil
@@ -2314,66 +2399,45 @@ func parseSAMLAuthStateFromResponse(response string, requestURL string, groupAcc
 }
 
 func authenticateWithVPNAuthURL(loginURL string, creds Credentials, presetCookiesJSON string, logWriter io.Writer, progressWriter io.Writer) (*vpnAuthResult, error) {
-	vpnAuthPath, err := ResolveVPNAuthBinary()
+	return authenticateWithAuthDriverSSO("", loginURL, ConnectOptions{Credentials: creds}, presetCookiesJSON, logWriter, progressWriter)
+}
+
+func authenticateWithAuthDriverSSO(server string, loginURL string, options ConnectOptions, presetCookiesJSON string, logWriter io.Writer, progressWriter io.Writer) (*vpnAuthResult, error) {
+	var presetCookies []vpnAuthCookie
+	if strings.TrimSpace(presetCookiesJSON) != "" {
+		if err := json.Unmarshal([]byte(presetCookiesJSON), &presetCookies); err != nil {
+			return nil, fmt.Errorf("decode preset cookies: %w", err)
+		}
+	}
+	serverURL := strings.TrimSpace(server)
+	if serverURL != "" && !strings.Contains(serverURL, "://") {
+		serverURL = "https://" + serverURL
+	}
+	req := AuthDriverRequest{
+		Protocol:      AuthDriverProtocolV1,
+		Mode:          openconnectcfg.AuthDriverModeSSOBrowser,
+		ServerURL:     serverURL,
+		ProtocolName:  openconnectcfg.NormalizeProtocol(options.Protocol),
+		SSOLoginURL:   loginURL,
+		ClientMimicry: authDriverClientMimicry(options.ClientMimicry),
+		Credentials: AuthDriverCredentials{
+			Username:       options.Credentials.Username,
+			Password:       options.Credentials.Password,
+			TOTPSecret:     options.Credentials.TOTPSecret,
+			ManualOTPStdin: options.Credentials.ManualOTPStdin,
+		},
+		PresetCookies: presetCookies,
+		DriverConfig:  options.AuthDriver.Config,
+	}
+	resp, err := RunAuthDriver(context.Background(), options.AuthDriver, req, logWriter, progressWriter)
 	if err != nil {
 		return nil, err
 	}
-
-	cmdArgs := []string{"--url", loginURL}
-	if creds.Username != "" {
-		cmdArgs = append(cmdArgs, "--username", creds.Username)
-	}
-	if creds.Password != "" {
-		cmdArgs = append(cmdArgs, "--password", creds.Password)
-	}
-	if creds.TOTPSecret != "" {
-		cmdArgs = append(cmdArgs, "--totp-secret", creds.TOTPSecret)
-	}
-	if creds.ManualOTPStdin {
-		cmdArgs = append(cmdArgs, "--manual-otp-stdin")
-	}
-
-	writeLogf(logWriter, "sso_browser_command: %s %s", vpnAuthPath, redactVPNAuthArgs(cmdArgs))
-	writeProgressf(progressWriter, "auth_stage: vpn_auth")
-
-	ctx, cancel := context.WithTimeout(context.Background(), authTimeout)
-	defer cancel()
-
-	stageWriter := newAuthStageWriter(logWriter, progressWriter, creds.TOTPSecret != "")
-	defer stageWriter.Flush()
-
-	cmd := execCommandContext(ctx, vpnAuthPath, cmdArgs...)
-	if creds.ManualOTPStdin {
-		cmd.Stdin = os.Stdin
-	}
-	if strings.TrimSpace(presetCookiesJSON) != "" {
-		cmd.Env = append(os.Environ(), "VPN_AUTH_PRESET_COOKIES_JSON="+presetCookiesJSON)
-	}
-	cmd.Stderr = stageWriter
-	out, err := cmd.Output()
-	if ctx.Err() == context.DeadlineExceeded {
-		return nil, fmt.Errorf("vpn-auth timed out after %s", authTimeout)
-	}
-	if err != nil {
-		if message := parseVPNAuthErrorOutput(out); message != "" {
-			return nil, fmt.Errorf("vpn-auth failed: %s", message)
-		}
-		return nil, fmt.Errorf("vpn-auth failed: %w", err)
-	}
-	if strings.TrimSpace(string(out)) == "" {
-		return nil, fmt.Errorf("vpn-auth returned no JSON on stdout")
-	}
-
-	var result vpnAuthResult
-	if err := json.Unmarshal(out, &result); err != nil {
-		return nil, fmt.Errorf("parse vpn-auth JSON: %w", err)
-	}
-	if strings.TrimSpace(result.Cookie) == "" {
-		return nil, fmt.Errorf("vpn-auth returned empty SSO token")
-	}
-	result.Cookie = strings.TrimSpace(result.Cookie)
-	result.CookieName = strings.TrimSpace(result.CookieName)
-	return &result, nil
+	return &vpnAuthResult{
+		Cookie:     resp.Token,
+		CookieName: resp.CookieName,
+		Cookies:    resp.Cookies,
+	}, nil
 }
 
 func parseVPNAuthErrorOutput(out []byte) string {
@@ -2515,7 +2579,11 @@ func completeSAMLAuthAtTarget(state *samlAuthState, server string, samlToken str
 }
 
 func performHostScan(ocPath string, state *samlAuthState, logWriter io.Writer) error {
-	csd, err := prepareCSDWrapper(ocPath, state.GroupAccess, logWriter)
+	return performHostScanWithConfig(ocPath, state, openconnectcfg.CSDConfig{Mode: openconnectcfg.CSDModeAuto}, logWriter)
+}
+
+func performHostScanWithConfig(ocPath string, state *samlAuthState, csdCfg openconnectcfg.CSDConfig, logWriter io.Writer) error {
+	csd, err := prepareCSDWrapperWithConfig(ocPath, state.GroupAccess, csdCfg, logWriter)
 	if err != nil {
 		return err
 	}
@@ -3374,9 +3442,20 @@ func extractXMLElement(body string, startPrefix string, endTag string) string {
 func prepareOpenConnectAuthHelpers(ocPath string, server string, options ConnectOptions, logWriter io.Writer) (*authHelperSpec, error) {
 	authMode := strings.ToLower(strings.TrimSpace(options.Auth))
 	useBrowserWrapper := authMode == "" || authMode == "saml" || authMode == "openconnect"
-	csdPostPath := findOpenConnectCSDPostScript(ocPath)
-	nativeCSD, nativeErr := resolveNativeCSDConfigForServer(server)
-	if !useBrowserWrapper && csdPostPath == "" && nativeCSD == nil {
+	csdMode := options.CSD.EffectiveMode()
+	var csdPostPath string
+	var nativeCSD *nativeCSDConfig
+	var nativeErr error
+	switch csdMode {
+	case openconnectcfg.CSDModeDisabled:
+		writeLogf(logWriter, "authenticate_csd_mode: disabled")
+	case openconnectcfg.CSDModeWrapper:
+		// Configured custom CSD wrapper is passed directly without auto-detection.
+	default:
+		csdPostPath = findOpenConnectCSDPostScript(ocPath)
+		nativeCSD, nativeErr = resolveNativeCSDConfigForServer(server)
+	}
+	if !useBrowserWrapper && csdMode != openconnectcfg.CSDModeWrapper && csdPostPath == "" && nativeCSD == nil {
 		return &authHelperSpec{}, nil
 	}
 
@@ -3398,34 +3477,56 @@ func prepareOpenConnectAuthHelpers(ocPath string, server string, options Connect
 		}
 		spec.Args = append(spec.Args, "--external-browser", browserWrapperPath)
 
-		vpnAuthPath, vpnAuthErr := ResolveVPNAuthBinary()
+		driverBin, driverArgs, driverErr := ResolveAuthDriver(options.AuthDriver)
 		pythonPath, pythonErr := execLookPathOpenConnect("python3")
 		curlPath, curlErr := execLookPathOpenConnect("curl")
-		if vpnAuthErr == nil && pythonErr == nil && curlErr == nil {
+		if driverErr == nil && pythonErr == nil && curlErr == nil {
+			serverURL := strings.TrimSpace(server)
+			if serverURL != "" && !strings.Contains(serverURL, "://") {
+				serverURL = "https://" + serverURL
+			}
+			envelope := struct {
+				Command []string          `json:"command"`
+				Request AuthDriverRequest `json:"request"`
+			}{
+				Command: append([]string{driverBin}, driverArgs...),
+				Request: AuthDriverRequest{
+					Protocol:      AuthDriverProtocolV1,
+					Mode:          openconnectcfg.AuthDriverModeSSOBrowser,
+					ServerURL:     serverURL,
+					ProtocolName:  openconnectcfg.NormalizeProtocol(options.Protocol),
+					ClientMimicry: authDriverClientMimicry(options.ClientMimicry),
+					Credentials: AuthDriverCredentials{
+						Username:       options.Credentials.Username,
+						Password:       options.Credentials.Password,
+						TOTPSecret:     options.Credentials.TOTPSecret,
+						ManualOTPStdin: options.Credentials.ManualOTPStdin,
+					},
+					DriverConfig: options.AuthDriver.Config,
+				},
+			}
+			reqBytes, marshalErr := json.Marshal(envelope)
+			if marshalErr != nil {
+				cleanup()
+				return nil, fmt.Errorf("marshal auth driver template: %w", marshalErr)
+			}
+			reqFilePath := filepath.Join(helperDir, "auth-request-template.json")
+			if err := os.WriteFile(reqFilePath, reqBytes, 0o600); err != nil {
+				cleanup()
+				return nil, fmt.Errorf("write auth driver template: %w", err)
+			}
 			spec.Env = append(spec.Env,
-				"OPENCONNECT_TUN_BROWSER_MODE=vpn_auth",
-				"OPENCONNECT_TUN_VPN_AUTH_BIN="+vpnAuthPath,
+				"OPENCONNECT_TUN_BROWSER_MODE=auth_driver",
+				"OPENCONNECT_TUN_AUTH_REQUEST_FILE="+reqFilePath,
 				"OPENCONNECT_TUN_JSON_PYTHON="+pythonPath,
 				"OPENCONNECT_TUN_CURL_BIN="+curlPath,
 			)
-			if options.Credentials.Username != "" {
-				spec.Env = append(spec.Env, "OPENCONNECT_TUN_VPN_AUTH_USERNAME="+options.Credentials.Username)
-			}
-			if options.Credentials.Password != "" {
-				spec.Env = append(spec.Env, "OPENCONNECT_TUN_VPN_AUTH_PASSWORD="+options.Credentials.Password)
-			}
-			if options.Credentials.TOTPSecret != "" {
-				spec.Env = append(spec.Env, "OPENCONNECT_TUN_VPN_AUTH_TOTP_SECRET="+options.Credentials.TOTPSecret)
-			}
-			if options.Credentials.ManualOTPStdin {
-				spec.Env = append(spec.Env, "OPENCONNECT_TUN_VPN_AUTH_MANUAL_OTP_STDIN=1")
-			}
-			writeLogf(logWriter, "authenticate_external_browser: %s (vpn-auth)", browserWrapperPath)
+			writeLogf(logWriter, "authenticate_external_browser: %s (auth-driver/v1: %s)", browserWrapperPath, driverBin)
 		} else {
 			openPath, err := execLookPathOpenConnect("open")
 			if err != nil {
 				cleanup()
-				return nil, fmt.Errorf("no browser launcher available for SAML flow (vpn-auth=%v python3=%v curl=%v open=%w)", vpnAuthErr, pythonErr, curlErr, err)
+				return nil, fmt.Errorf("no browser launcher available for SAML flow (driver=%v python3=%v curl=%v open=%w)", driverErr, pythonErr, curlErr, err)
 			}
 			spec.Env = append(spec.Env,
 				"OPENCONNECT_TUN_BROWSER_MODE=open",
@@ -3439,7 +3540,11 @@ func prepareOpenConnectAuthHelpers(ocPath string, server string, options Connect
 		writeLogf(logWriter, "authenticate_csd_native_unavailable: %v", nativeErr)
 	}
 
-	if csdPostPath != "" || nativeCSD != nil {
+	if csdMode == openconnectcfg.CSDModeWrapper {
+		wrapperPath := strings.TrimSpace(options.CSD.Wrapper)
+		spec.Args = append(spec.Args, "--csd-wrapper", wrapperPath)
+		writeLogf(logWriter, "authenticate_csd_wrapper: configured=%s", wrapperPath)
+	} else if csdMode != openconnectcfg.CSDModeDisabled && (csdPostPath != "" || nativeCSD != nil) {
 		csd, err := prepareCSDWrapperWithDir(csdPostPath, helperDir, nativeCSD)
 		if err != nil {
 			cleanup()
@@ -3467,6 +3572,18 @@ type csdWrapperSpec struct {
 }
 
 func prepareCSDWrapper(ocPath string, server string, logWriter io.Writer) (*csdWrapperSpec, error) {
+	return prepareCSDWrapperWithConfig(ocPath, server, openconnectcfg.CSDConfig{Mode: openconnectcfg.CSDModeAuto}, logWriter)
+}
+
+func prepareCSDWrapperWithConfig(ocPath string, server string, csdCfg openconnectcfg.CSDConfig, logWriter io.Writer) (*csdWrapperSpec, error) {
+	if csdCfg.EffectiveMode() == openconnectcfg.CSDModeWrapper {
+		wrapperPath := strings.TrimSpace(csdCfg.Wrapper)
+		if wrapperPath == "" {
+			return nil, fmt.Errorf("csd.wrapper is required when csd.mode=wrapper")
+		}
+		writeLogf(logWriter, "hostscan_csd_wrapper: configured=%s", wrapperPath)
+		return &csdWrapperSpec{WrapperPath: wrapperPath}, nil
+	}
 	csdPostPath := findOpenConnectCSDPostScript(ocPath)
 	var nativeCSD *nativeCSDConfig
 	var nativeErr error
@@ -3715,10 +3832,11 @@ func connectWithCookie(auth *authResult, ocPath, script, pidFilePath string, log
 	clientMimicry = cloneClientMimicry(clientMimicry)
 	clientProfile := aggregateAuthClientProfileForMimicry(detectAggregateAuthClientProfile(), clientMimicry)
 	localHostname := openConnectLocalHostname(clientProfile, clientMimicry)
+	protocol := openconnectcfg.NormalizeProtocol(auth.Protocol)
 	cmdArgs := appendOpenConnectClientIdentityArgs([]string{
 		ocPath,
 		"--cookie-on-stdin",
-		"--protocol=anyconnect",
+		"--protocol=" + protocol,
 		"--background",
 		"--pid-file=" + pidFilePath,
 	}, clientProfile, localHostname, clientMimicry)
@@ -3825,13 +3943,17 @@ func waitForOpenConnectPIDFile(pidFilePath string, timeout time.Duration) (int, 
 }
 
 func buildOpenConnectCommandPreview(ocPath, server, script, pidFilePath string, privilegedMode string, clientMimicry ClientMimicry) []string {
+	return buildOpenConnectCommandPreviewWithProtocol(ocPath, server, openconnectcfg.ProtocolAnyConnect, script, pidFilePath, privilegedMode, clientMimicry)
+}
+
+func buildOpenConnectCommandPreviewWithProtocol(ocPath, server, protocol, script, pidFilePath string, privilegedMode string, clientMimicry ClientMimicry) []string {
 	clientMimicry = cloneClientMimicry(clientMimicry)
 	clientProfile := aggregateAuthClientProfileForMimicry(detectAggregateAuthClientProfile(), clientMimicry)
 	localHostname := openConnectLocalHostname(clientProfile, clientMimicry)
 	command := appendOpenConnectClientIdentityArgs([]string{
 		ocPath,
 		"--cookie-on-stdin",
-		"--protocol=anyconnect",
+		"--protocol=" + openconnectcfg.NormalizeProtocol(protocol),
 		"--background",
 	}, clientProfile, localHostname, clientMimicry)
 	if privilegedMode == PrivilegedModeHelper {
@@ -4392,48 +4514,44 @@ if [ "$#" -lt 1 ]; then
 fi
 
 url=$1
-browser_mode=${OPENCONNECT_TUN_BROWSER_MODE:-vpn_auth}
+browser_mode=${OPENCONNECT_TUN_BROWSER_MODE:-auth_driver}
 if [ "$browser_mode" = "open" ]; then
   open_bin=${OPENCONNECT_TUN_OPEN_BIN:-open}
   exec "$open_bin" "$url"
 fi
 
-vpn_auth_bin=${OPENCONNECT_TUN_VPN_AUTH_BIN:-vpn-auth}
+req_file=${OPENCONNECT_TUN_AUTH_REQUEST_FILE:-}
 json_python=${OPENCONNECT_TUN_JSON_PYTHON:-python3}
 curl_bin=${OPENCONNECT_TUN_CURL_BIN:-curl}
 
-set -- "$vpn_auth_bin" --url "$url"
-if [ -n "${OPENCONNECT_TUN_VPN_AUTH_USERNAME:-}" ]; then
-  set -- "$@" --username "$OPENCONNECT_TUN_VPN_AUTH_USERNAME"
-fi
-if [ -n "${OPENCONNECT_TUN_VPN_AUTH_PASSWORD:-}" ]; then
-  set -- "$@" --password "$OPENCONNECT_TUN_VPN_AUTH_PASSWORD"
-fi
-if [ -n "${OPENCONNECT_TUN_VPN_AUTH_TOTP_SECRET:-}" ]; then
-  set -- "$@" --totp-secret "$OPENCONNECT_TUN_VPN_AUTH_TOTP_SECRET"
-fi
-if [ -n "${OPENCONNECT_TUN_VPN_AUTH_MANUAL_OTP_STDIN:-}" ]; then
-  set -- "$@" --manual-otp-stdin
-fi
-
-if ! result=$("$@"); then
-  echo "vpn-auth external-browser helper failed" >&2
+if [ -z "$req_file" ] || [ ! -f "$req_file" ]; then
+  echo "auth driver request template missing" >&2
   exit 1
 fi
 
-if ! callback_url=$(printf '%s' "$result" | "$json_python" -c 'import json, sys, urllib.parse
-data = json.load(sys.stdin)
-url = data.get("url", "")
-if url:
-    print(url)
-    raise SystemExit(0)
-cookie = data.get("cookie", "")
-if cookie:
-    print("http://localhost:29786/api/sso/" + urllib.parse.quote(cookie, safe=""))
-    raise SystemExit(0)
-raise SystemExit(1)
-'); then
-  echo "vpn-auth external-browser helper did not return a callback URL" >&2
+if ! callback_url=$("$json_python" - "$req_file" "$url" <<'PY'
+import json, subprocess, sys, urllib.parse
+
+req_file, sso_url = sys.argv[1], sys.argv[2]
+with open(req_file, "r", encoding="utf-8") as fh:
+    envelope = json.load(fh)
+cmd = envelope.get("command") or []
+req = envelope.get("request") or {}
+req["sso_login_url"] = sso_url
+payload = (json.dumps(req) + "\n").encode("utf-8")
+proc = subprocess.run(cmd, input=payload, stdout=subprocess.PIPE, stderr=sys.stderr, check=False)
+if proc.returncode != 0:
+    raise SystemExit(proc.returncode)
+data = json.loads(proc.stdout.decode("utf-8"))
+if data.get("protocol") != "wave-tun-auth-provider/v1" or not data.get("ok"):
+    raise SystemExit(1)
+token = (data.get("token") or data.get("cookie") or "").strip()
+if not token:
+    raise SystemExit(1)
+print("http://localhost:29786/api/sso/" + urllib.parse.quote(token, safe=""))
+PY
+); then
+  echo "auth-driver external-browser helper failed" >&2
   exit 1
 fi
 
@@ -4441,7 +4559,7 @@ case "$callback_url" in
   http://localhost:29786/*|http://[::1]:29786/*)
     ;;
   *)
-    echo "vpn-auth external-browser helper returned unexpected callback URL: $callback_url" >&2
+    echo "auth-driver external-browser helper returned unexpected callback URL: $callback_url" >&2
     exit 1
     ;;
 esac

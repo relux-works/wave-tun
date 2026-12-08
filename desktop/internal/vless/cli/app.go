@@ -155,7 +155,7 @@ func (a *App) runSetup(args []string) int {
 	fs.SetOutput(a.stderr)
 
 	configPath := fs.String("config", "", "Path to config file")
-	sourceURL := fs.String("source-url", os.Getenv("DANCEVPN_SUBSCRIPTION_URL"), "VLESS source URL or literal vless:// URI")
+	sourceURL := fs.String("source-url", os.Getenv("WAVE_TUN_SUBSCRIPTION_URL"), "VLESS source URL or literal vless:// URI")
 	sourceMode := fs.String("source-mode", "", "Optional source mode override: proxy, direct or amnezia")
 	profileSelector := fs.String("profile", "", "Optional default profile selector by id, name, endpoint, transport, or substring")
 	serverName := fs.String("server", "default", "Configured VLESS server name to create")
@@ -227,7 +227,7 @@ func (a *App) runInit(args []string) int {
 	fs.SetOutput(a.stderr)
 
 	configPath := fs.String("config", "", "Path to config file")
-	subscriptionURL := fs.String("subscription-url", os.Getenv("DANCEVPN_SUBSCRIPTION_URL"), "Subscription URL to write into local config")
+	subscriptionURL := fs.String("subscription-url", os.Getenv("WAVE_TUN_SUBSCRIPTION_URL"), "Subscription URL to write into local config")
 	force := fs.Bool("force", false, "Overwrite config if it already exists")
 
 	if err := fs.Parse(args); err != nil {

@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
 )
 
 const (
@@ -138,15 +140,28 @@ func diagnoseBrokenSymlink(path string) string {
 	return fmt.Sprintf("broken symlink at %s -> %s (target missing); reinstall standalone binary via ./scripts/setup.sh", path, target)
 }
 
-// PreflightTools verifies all required local executables for the requested
-// OpenConnect connect mode before any network request, hostscan, or tunnel mutation.
+// PreflightTools verifies all required local executables and config contracts
+// for the requested OpenConnect connect mode before any network request,
+// hostscan, or tunnel mutation.
 func PreflightTools(options ConnectOptions) error {
+	if err := openconnectcfg.ValidateProtocol(options.Protocol); err != nil {
+		return err
+	}
+	if err := options.CSD.Validate(); err != nil {
+		return err
+	}
+	if err := options.AuthDriver.Validate(); err != nil {
+		return err
+	}
 	if _, err := ResolveToolBinary("openconnect"); err != nil {
 		return err
 	}
 	authMode := strings.ToLower(strings.TrimSpace(options.Auth))
-	if authMode == "" || authMode == AuthModeAggregate {
-		if _, err := ResolveVPNAuthBinary(); err != nil {
+	usesDriver := options.AuthDriver.EffectiveMode() == openconnectcfg.AuthDriverModeFullSession ||
+		strings.TrimSpace(options.AuthDriver.Command) != "" ||
+		authMode == "" || authMode == AuthModeAggregate
+	if usesDriver {
+		if _, _, err := ResolveAuthDriver(options.AuthDriver); err != nil {
 			return err
 		}
 	}

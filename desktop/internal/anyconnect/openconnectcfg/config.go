@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
 )
 
 type Config struct {
@@ -117,14 +119,153 @@ func (r PACRewriteRule) Validate() error {
 	return nil
 }
 
+const (
+	ProtocolAnyConnect = "anyconnect"
+	ProtocolGP         = "gp"
+	ProtocolPulse      = "pulse"
+	ProtocolNC         = "nc"
+	ProtocolFortinet   = "fortinet"
+	ProtocolF5         = "f5"
+	ProtocolArray      = "array"
+
+	CSDModeAuto     = "auto"
+	CSDModeDisabled = "disabled"
+	CSDModeWrapper  = "wrapper"
+
+	AuthDriverModeSSOBrowser  = "sso_browser"
+	AuthDriverModeFullSession = "full_session"
+
+	DefaultAuthDriverTimeout = 5 * time.Minute
+	MinAuthDriverTimeout     = 5 * time.Second
+	MaxAuthDriverTimeout     = 15 * time.Minute
+)
+
+var AllowedProtocols = []string{
+	ProtocolAnyConnect,
+	ProtocolGP,
+	ProtocolPulse,
+	ProtocolNC,
+	ProtocolFortinet,
+	ProtocolF5,
+	ProtocolArray,
+}
+
+func NormalizeProtocol(raw string) string {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	if normalized == "" {
+		return ProtocolAnyConnect
+	}
+	return normalized
+}
+
+func ValidateProtocol(raw string) error {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return nil
+	}
+	for _, allowed := range AllowedProtocols {
+		if trimmed == allowed {
+			return nil
+		}
+	}
+	return fmt.Errorf("openconnect.protocol %q must be one of: %s", raw, strings.Join(AllowedProtocols, ", "))
+}
+
+type CSDConfig struct {
+	Mode    string `json:"mode,omitempty"`
+	Wrapper string `json:"wrapper,omitempty"`
+}
+
+func (c CSDConfig) EffectiveMode() string {
+	mode := strings.ToLower(strings.TrimSpace(c.Mode))
+	if mode == "" {
+		return CSDModeAuto
+	}
+	return mode
+}
+
+func (c CSDConfig) Validate() error {
+	if strings.ContainsFunc(c.Mode, unicode.IsControl) || strings.ContainsFunc(c.Wrapper, unicode.IsControl) {
+		return errors.New("openconnect.csd fields must not contain control characters")
+	}
+	switch c.EffectiveMode() {
+	case CSDModeAuto, CSDModeDisabled:
+		return nil
+	case CSDModeWrapper:
+		if strings.TrimSpace(c.Wrapper) == "" {
+			return errors.New("openconnect.csd.wrapper is required when csd.mode is wrapper")
+		}
+		return nil
+	default:
+		return fmt.Errorf("openconnect.csd.mode %q must be one of: auto, disabled, wrapper", c.Mode)
+	}
+}
+
+type AuthDriverConfig struct {
+	Name    string         `json:"name,omitempty"`
+	Command string         `json:"command,omitempty"`
+	Args    []string       `json:"args,omitempty"`
+	Mode    string         `json:"mode,omitempty"`
+	Timeout string         `json:"timeout,omitempty"`
+	Config  map[string]any `json:"config,omitempty"`
+}
+
+func (d AuthDriverConfig) EffectiveMode() string {
+	mode := strings.ToLower(strings.TrimSpace(d.Mode))
+	if mode == "" {
+		return AuthDriverModeSSOBrowser
+	}
+	return mode
+}
+
+func (d AuthDriverConfig) EffectiveTimeout() (time.Duration, error) {
+	raw := strings.TrimSpace(d.Timeout)
+	if raw == "" {
+		return DefaultAuthDriverTimeout, nil
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("openconnect.auth.driver.timeout %q is invalid: %w", d.Timeout, err)
+	}
+	if parsed < MinAuthDriverTimeout || parsed > MaxAuthDriverTimeout {
+		return 0, fmt.Errorf("openconnect.auth.driver.timeout must be between %s and %s, got %s", MinAuthDriverTimeout, MaxAuthDriverTimeout, parsed)
+	}
+	return parsed, nil
+}
+
+func (d AuthDriverConfig) Validate() error {
+	for _, value := range []string{d.Name, d.Command, d.Mode, d.Timeout} {
+		if strings.ContainsFunc(value, unicode.IsControl) {
+			return errors.New("openconnect.auth.driver fields must not contain control characters")
+		}
+	}
+	for _, arg := range d.Args {
+		if strings.ContainsRune(arg, '\x00') {
+			return errors.New("openconnect.auth.driver.args must not contain NUL bytes")
+		}
+	}
+	switch d.EffectiveMode() {
+	case AuthDriverModeSSOBrowser, AuthDriverModeFullSession:
+	default:
+		return fmt.Errorf("openconnect.auth.driver.mode %q must be one of: %s, %s", d.Mode, AuthDriverModeSSOBrowser, AuthDriverModeFullSession)
+	}
+	if _, err := d.EffectiveTimeout(); err != nil {
+		return err
+	}
+	return nil
+}
+
 type ServerConfig struct {
-	ServerURL     string                   `json:"server_url,omitempty"`
-	URL           string                   `json:"url,omitempty"`
-	Auth          *AuthConfig              `json:"auth,omitempty"`
-	ClientMimicry *ClientMimicryConfig     `json:"client_mimicry,omitempty"`
-	SplitInclude  *SplitIncludeConfig      `json:"split_include,omitempty"`
-	PAC           *PACConfig               `json:"pac,omitempty"`
-	Profiles      map[string]ProfileConfig `json:"profiles,omitempty"`
+	ServerURL       string                   `json:"server_url,omitempty"`
+	URL             string                   `json:"url,omitempty"`
+	Protocol        string                   `json:"protocol,omitempty"`
+	CSD             *CSDConfig               `json:"csd,omitempty"`
+	ProfileScanDirs []string                 `json:"profile_scan_dirs,omitempty"`
+	Auth            *AuthConfig              `json:"auth,omitempty"`
+	ClientMimicry   *ClientMimicryConfig     `json:"client_mimicry,omitempty"`
+	SplitInclude    *SplitIncludeConfig      `json:"split_include,omitempty"`
+	PAC             *PACConfig               `json:"pac,omitempty"`
+	Profiles        map[string]ProfileConfig `json:"profiles,omitempty"`
 }
 
 type ProfileConfig struct {
@@ -165,6 +306,7 @@ type AuthConfig struct {
 	TOTPKeychainAccount     string              `json:"totp_secret_keychain_account,omitempty"`
 	SecondFactor            *SecondFactorConfig `json:"second_factor,omitempty"`
 	FallbackServers         []string            `json:"fallback_servers,omitempty"`
+	Driver                  *AuthDriverConfig   `json:"driver,omitempty"`
 }
 
 func DefaultPath() string {
@@ -497,6 +639,36 @@ func (c Config) EffectiveClientMimicry(server string) ClientMimicryConfig {
 	return ClientMimicryConfig{}
 }
 
+func (c Config) EffectiveProtocol(server string) string {
+	server = strings.TrimSpace(server)
+	if server != "" {
+		if _, override, _, ok, _ := c.resolveServerConfig(server); ok && strings.TrimSpace(override.Protocol) != "" {
+			return NormalizeProtocol(override.Protocol)
+		}
+	}
+	return ProtocolAnyConnect
+}
+
+func (c Config) EffectiveCSD(server string) CSDConfig {
+	server = strings.TrimSpace(server)
+	if server != "" {
+		if _, override, _, ok, _ := c.resolveServerConfig(server); ok && override.CSD != nil {
+			return *override.CSD
+		}
+	}
+	return CSDConfig{Mode: CSDModeAuto}
+}
+
+func (c Config) EffectiveProfileScanDirs(server string) []string {
+	server = strings.TrimSpace(server)
+	if server != "" {
+		if _, override, _, ok, _ := c.resolveServerConfig(server); ok && len(override.ProfileScanDirs) > 0 {
+			return cloneStrings(override.ProfileScanDirs)
+		}
+	}
+	return nil
+}
+
 func (c Config) EffectiveAuthFallbackServers(server string) []string {
 	server = strings.TrimSpace(server)
 	if server == "" {
@@ -656,12 +828,104 @@ func (c *Config) resolveRelativePaths(baseDir string) {
 	}
 	for key, server := range c.Servers {
 		server.PAC = resolvePACFilePath(server.PAC, baseDir)
+		server.CSD = ResolveCSDPaths(server.CSD, baseDir)
+		server.ProfileScanDirs = ResolveScanDirs(server.ProfileScanDirs, baseDir)
+		if server.Auth != nil && server.Auth.Driver != nil {
+			authCopy := *server.Auth
+			authCopy.Driver = ResolveAuthDriverPaths(server.Auth.Driver, baseDir)
+			server.Auth = &authCopy
+		}
 		for profileKey, profile := range server.Profiles {
 			profile.PAC = resolvePACFilePath(profile.PAC, baseDir)
 			server.Profiles[profileKey] = profile
 		}
 		c.Servers[key] = server
 	}
+}
+
+func ResolveCSDPaths(value *CSDConfig, baseDir string) *CSDConfig {
+	if value == nil {
+		return nil
+	}
+	resolved := *value
+	wrapper := strings.TrimSpace(resolved.Wrapper)
+	if wrapper != "" {
+		resolved.Wrapper = resolvePathRelative(wrapper, baseDir)
+	}
+	return &resolved
+}
+
+func ResolveScanDirs(dirs []string, baseDir string) []string {
+	if len(dirs) == 0 {
+		return dirs
+	}
+	resolved := make([]string, len(dirs))
+	for i, dir := range dirs {
+		trimmed := strings.TrimSpace(dir)
+		if trimmed == "" {
+			resolved[i] = dir
+			continue
+		}
+		resolved[i] = resolvePathRelative(trimmed, baseDir)
+	}
+	return resolved
+}
+
+func ResolveAuthDriverPaths(value *AuthDriverConfig, baseDir string) *AuthDriverConfig {
+	if value == nil {
+		return nil
+	}
+	resolved := CloneAuthDriverConfig(value)
+	cmd := strings.TrimSpace(resolved.Command)
+	if cmd != "" && (strings.HasPrefix(cmd, "~/") || strings.ContainsRune(cmd, filepath.Separator)) {
+		resolved.Command = resolvePathRelative(cmd, baseDir)
+	}
+	return resolved
+}
+
+func resolvePathRelative(value string, baseDir string) string {
+	if strings.HasPrefix(value, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, strings.TrimPrefix(value, "~/"))
+		}
+		return value
+	}
+	if !filepath.IsAbs(value) && baseDir != "" {
+		return filepath.Join(baseDir, value)
+	}
+	return value
+}
+
+func CloneCSDConfig(value *CSDConfig) *CSDConfig {
+	if value == nil {
+		return nil
+	}
+	cp := *value
+	return &cp
+}
+
+func CloneAuthDriverConfig(value *AuthDriverConfig) *AuthDriverConfig {
+	if value == nil {
+		return nil
+	}
+	cp := *value
+	cp.Args = cloneStrings(value.Args)
+	if value.Config != nil {
+		raw, err := json.Marshal(value.Config)
+		if err == nil {
+			var cloned map[string]any
+			if json.Unmarshal(raw, &cloned) == nil {
+				cp.Config = cloned
+			}
+		}
+		if cp.Config == nil {
+			cp.Config = make(map[string]any, len(value.Config))
+			for k, v := range value.Config {
+				cp.Config[k] = v
+			}
+		}
+	}
+	return &cp
 }
 
 func resolvePACFilePath(value *PACConfig, baseDir string) *PACConfig {
@@ -802,6 +1066,10 @@ func mergeAuthConfigOverride(base AuthConfig, override *AuthConfig) AuthConfig {
 	}
 	if override.FallbackServers != nil {
 		result.FallbackServers = cloneStrings(override.FallbackServers)
+	}
+	result.Driver = CloneAuthDriverConfig(base.Driver)
+	if override.Driver != nil {
+		result.Driver = CloneAuthDriverConfig(override.Driver)
 	}
 	return result
 }

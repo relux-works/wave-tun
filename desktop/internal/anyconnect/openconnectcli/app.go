@@ -428,6 +428,10 @@ type runOptions struct {
 	username            string
 	password            string
 	totpSecret          string
+	protocol            string
+	csd                 openconnectcfg.CSDConfig
+	authDriver          openconnectcfg.AuthDriverConfig
+	profileScanDirs     []string
 	clientMimicry       openconnect.ClientMimicry
 	authFallbackServers []string
 	vpnDomains          []string
@@ -590,6 +594,22 @@ func (a *App) parseRunOptions(name string, args []string) (runOptions, int, erro
 		effectiveServer = host.Address
 	}
 	resolvedAuthCfg := cfg.EffectiveAuth(firstNonEmpty(effectiveServer, resolvedServer))
+	resolvedProtocol := cfg.EffectiveProtocol(firstNonEmpty(effectiveServer, resolvedServer))
+	resolvedCSD := cfg.EffectiveCSD(firstNonEmpty(effectiveServer, resolvedServer))
+	resolvedProfileScanDirs := cfg.EffectiveProfileScanDirs(firstNonEmpty(effectiveServer, resolvedServer))
+	var resolvedAuthDriver openconnectcfg.AuthDriverConfig
+	if resolvedAuthCfg.Driver != nil {
+		resolvedAuthDriver = *openconnectcfg.CloneAuthDriverConfig(resolvedAuthCfg.Driver)
+	}
+	if err := openconnectcfg.ValidateProtocol(resolvedProtocol); err != nil {
+		return runOptions{}, 1, err
+	}
+	if err := resolvedCSD.Validate(); err != nil {
+		return runOptions{}, 1, err
+	}
+	if err := resolvedAuthDriver.Validate(); err != nil {
+		return runOptions{}, 1, err
+	}
 	resolvedClientMimicry := toOpenConnectClientMimicry(cfg.EffectiveClientMimicry(firstNonEmpty(effectiveServer, resolvedServer)))
 	resolvedAuthFallbackServers := cfg.EffectiveAuthFallbackServers(firstNonEmpty(effectiveServer, resolvedServer))
 	resolvedSecondFactorMode, err := resolveSecondFactorMode(*secondFactorMode, resolvedAuthCfg)
@@ -632,6 +652,10 @@ func (a *App) parseRunOptions(name string, args []string) (runOptions, int, erro
 		username:            resolvedUsername,
 		password:            resolvedPassword,
 		totpSecret:          resolvedTOTP,
+		protocol:            resolvedProtocol,
+		csd:                 resolvedCSD,
+		authDriver:          resolvedAuthDriver,
+		profileScanDirs:     resolvedProfileScanDirs,
 		clientMimicry:       resolvedClientMimicry,
 		authFallbackServers: resolvedAuthFallbackServers,
 		vpnDomains:          resolvedVPNDomains,
@@ -669,6 +693,9 @@ func (a *App) executeRun(options runOptions, reconnect bool, commandName string)
 	homeDir, _ := os.UserHomeDir()
 	result, err := openconnect.Connect(openconnect.ConnectOptions{
 		Server:         options.server,
+		Protocol:       options.protocol,
+		CSD:            options.csd,
+		AuthDriver:     options.authDriver,
 		Profile:        options.profile,
 		Auth:           options.auth,
 		Mode:           options.mode,
@@ -687,7 +714,7 @@ func (a *App) executeRun(options runOptions, reconnect bool, commandName string)
 		},
 		ClientMimicry:       options.clientMimicry,
 		AuthFallbackServers: options.authFallbackServers,
-		ProfilePaths:        openconnect.DefaultProfileSearchPaths(homeDir),
+		ProfilePaths:        openconnect.ProfileSearchPaths(homeDir, options.profileScanDirs),
 		CacheDir:            options.cacheDir,
 		ProgressWriter:      a.stderr,
 		DryRun:              options.dryRun,

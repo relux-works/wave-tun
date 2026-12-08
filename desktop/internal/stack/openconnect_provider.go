@@ -65,7 +65,7 @@ func (p *OpenConnectProvider) load(selector string) (openconnectcfg.Config, open
 				profiles[name] = openconnectcfg.ProfileConfig{Name: name}
 			}
 		}
-		cfg = openconnectcfg.Config{CacheDir: oc.CacheDir, DefaultMode: oc.Mode, Servers: map[string]openconnectcfg.ServerConfig{spec.Server: {ServerURL: oc.ServerURL, Auth: oc.Auth, ClientMimicry: oc.ClientMimicry, SplitInclude: oc.SplitInclude, PAC: oc.PAC, Profiles: profiles}}}
+		cfg = openconnectcfg.Config{CacheDir: oc.CacheDir, DefaultMode: oc.Mode, Servers: map[string]openconnectcfg.ServerConfig{spec.Server: {ServerURL: oc.ServerURL, Protocol: oc.Protocol, CSD: oc.CSD, ProfileScanDirs: oc.ProfileScanDirs, Auth: oc.Auth, ClientMimicry: oc.ClientMimicry, SplitInclude: oc.SplitInclude, PAC: oc.PAC, Profiles: profiles}}}
 		server := cfg.Servers[spec.Server]
 		if server.ServerURL == "" {
 			server.ServerURL = srv.Source.URL
@@ -169,17 +169,20 @@ func (p *OpenConnectProvider) Prepare(ctx context.Context, spec MemberSpec, peer
 		split = cfg.EffectiveSplitInclude(sel.ServerURL, sel.ProfileKey)
 	}
 	mimic := cfg.EffectiveClientMimicry(sel.ServerURL)
-	options := openconnect.ConnectOptions{Server: sel.ServerURL, Profile: sel.Profile, Auth: authMode, Mode: mode, CacheDir: openconnect.ResolveCacheDir(cfg.CacheDir), SuppressReconcile: true,
+	auth := cfg.EffectiveAuth(sel.ServerURL)
+	options := openconnect.ConnectOptions{Server: sel.ServerURL, Protocol: cfg.EffectiveProtocol(sel.ServerURL), CSD: cfg.EffectiveCSD(sel.ServerURL), Profile: sel.Profile, Auth: authMode, Mode: mode, CacheDir: openconnect.ResolveCacheDir(cfg.CacheDir), SuppressReconcile: true,
 		IncludeRoutes: split.Routes, VPNDomains: split.VPNDomains, BypassSuffixes: split.BypassSuffixes, VPNNameservers: split.Nameservers,
 		PACURL: pac.URL, PACScript: script, PACRewrites: pac.Rewrites, ProgressWriter: p.ProgressWriter,
 		ClientMimicry:       openconnect.ClientMimicry{UserAgent: mimic.UserAgent, Version: mimic.Version, OS: mimic.OS, DeviceID: mimic.DeviceID, LocalHostname: mimic.LocalHostname, AuthMethods: mimic.AuthMethods, HTTPHeaders: mimic.HTTPHeaders},
 		AuthFallbackServers: cfg.EffectiveAuthFallbackServers(sel.ServerURL)}
+	if auth.Driver != nil {
+		options.AuthDriver = *openconnectcfg.CloneAuthDriverConfig(auth.Driver)
+	}
 	if options.ProgressWriter == nil {
 		options.ProgressWriter = io.Discard
 	}
 	home, _ := os.UserHomeDir()
-	options.ProfilePaths = openconnect.DefaultProfileSearchPaths(home)
-	auth := cfg.EffectiveAuth(sel.ServerURL)
+	options.ProfilePaths = openconnect.ProfileSearchPaths(home, cfg.EffectiveProfileScanDirs(sel.ServerURL))
 	lookup := p.LookupSecret
 	if lookup == nil {
 		lookup = keychain.Get

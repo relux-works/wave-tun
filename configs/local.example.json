@@ -1,6 +1,6 @@
 {
   "current": {
-    "server": "dance",
+    "server": "provider-a",
     "profile": "default"
   },
   "servers": {
@@ -22,14 +22,14 @@
         "us": {"match": {"country": "US"}, "pick": "probe"}
       }
     },
-    "dance": {
+    "provider-a": {
       "source": {
         "mode": "proxy",
-        "url": "https://key.vpn.dance/connect?key=REPLACE_ME"
+        "url": "https://sub.example.com/connect?key=REPLACE_ME"
       },
-      "cache_dir": ".cache/vless-tun/dance",
+      "cache_dir": ".cache/wave-tun/provider-a",
       "artifacts": {
-        "singbox_config_path": "configs/generated/sing-box_dance.json"
+        "singbox_config_path": "configs/generated/sing-box_provider-a.json"
       },
       "engine": {
         "type": "sing-box"
@@ -40,11 +40,7 @@
           ".рф"
         ],
         "bypass_exclude_suffixes": [
-          ".telegram.org",
-          "t.me",
-          ".telegram.me",
-          ".telegra.ph",
-          ".telesco.pe"
+          ".example.org"
         ],
         "routes": []
       },
@@ -59,15 +55,15 @@
         }
       }
     },
-    "freedom": {
+    "provider-xray": {
       "source": {
         "mode": "proxy",
-        "url": "https://example.com/freedom/REPLACE_ME"
+        "url": "https://sub.example.com/xray/REPLACE_ME"
       },
-      "cache_dir": ".cache/vless-tun/freedom",
+      "cache_dir": ".cache/wave-tun/provider-xray",
       "artifacts": {
-        "singbox_config_path": "configs/generated/sing-box_freedom.json",
-        "xray_config_path": "configs/generated/xray_freedom.json"
+        "singbox_config_path": "configs/generated/sing-box_provider-xray.json",
+        "xray_config_path": "configs/generated/xray_provider-xray.json"
       },
       "engine": {
         "type": "xray",
@@ -85,18 +81,68 @@
           ".ru",
           ".рф"
         ],
-        "bypass_exclude_suffixes": [
-          ".telegram.org",
-          "t.me",
-          ".telegram.me",
-          ".telegra.ph",
-          ".telesco.pe"
-        ],
         "routes": []
       },
       "profiles": {
         "default": {
           "selector": ""
+        }
+      }
+    },
+    "corp-vpn": {
+      "engine": {
+        "type": "openconnect"
+      },
+      "source": {
+        "mode": "openconnect"
+      },
+      "openconnect": {
+        "server_url": "https://vpn.corp.example/outside",
+        "protocol": "anyconnect",
+        "mode": "split-include",
+        "csd": {
+          "mode": "auto"
+        },
+        "profile_scan_dirs": [],
+        "client_mimicry": {
+          "user_agent": "AnyConnect",
+          "version": "5.1.0",
+          "os": "mac-intel",
+          "local_hostname": "workstation-1"
+        },
+        "auth": {
+          "username_keychain_account": "corp-vpn/username",
+          "password_keychain_account": "corp-vpn/password",
+          "second_factor": {
+            "mode": "totp_auto",
+            "totp_secret_keychain_account": "corp-vpn/totp"
+          },
+          "driver": {
+            "name": "vpn-auth",
+            "mode": "sso_browser",
+            "timeout": "5m",
+            "config": {
+              "selectors": {
+                "username": ["#username"],
+                "password": ["#password"],
+                "otp": ["input[name='otp']"],
+                "submit": ["button[type='submit']"]
+              }
+            }
+          }
+        },
+        "split_include": {
+          "routes": ["10.20.0.0/16"],
+          "vpn_domains": ["corp.example"],
+          "nameservers": ["10.20.0.53"]
+        }
+      },
+      "profiles": {
+        "outside": {
+          "openconnect": {
+            "name": "Outside",
+            "mode": "split-include"
+          }
         }
       }
     }

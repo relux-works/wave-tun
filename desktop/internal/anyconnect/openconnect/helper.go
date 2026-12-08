@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
 	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 )
 
@@ -159,7 +160,7 @@ func typedOpenConnectStartRequest(auth *authResult, script, pidFilePath string, 
 	mimicry = cloneClientMimicry(mimicry)
 	profile := aggregateAuthClientProfileForMimicry(detectAggregateAuthClientProfile(), mimicry)
 	return vpncore.OpenConnectStartRequest{
-		ServerURL: server, Protocol: "anyconnect", ScriptPath: script, PIDFilePath: pidFilePath, Cookie: auth.Cookie,
+		ServerURL: server, Protocol: openconnectcfg.NormalizeProtocol(auth.Protocol), ScriptPath: script, PIDFilePath: pidFilePath, Cookie: auth.Cookie, ServerCert: strings.TrimSpace(auth.Fingerprint),
 		UserAgent: userAgentForClientMimicry(mimicry), OS: firstNonEmpty(strings.TrimSpace(mimicry.OS), strings.TrimSpace(profile.DeviceID), "mac-intel"),
 		VersionString: strings.TrimSpace(profile.Version), LocalHostname: openConnectLocalHostname(profile, mimicry),
 	}

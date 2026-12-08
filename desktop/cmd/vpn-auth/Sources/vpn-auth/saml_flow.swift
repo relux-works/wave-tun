@@ -1,6 +1,43 @@
 import Foundation
 
-// MARK: - AnyConnect SAML SSO v2 Protocol
+// MARK: - OpenConnect SAML SSO v2 Protocol
+
+struct SAMLClientMimicry {
+    let userAgent: String
+    let version: String
+    let deviceID: String
+    let authMethods: [String]
+    let httpHeaders: [String: String]
+
+    static let defaultMimicry = SAMLClientMimicry(
+        userAgent: "AnyConnect",
+        version: "v9.12-unknown",
+        deviceID: "mac-intel",
+        authMethods: ["single-sign-on-v2"],
+        httpHeaders: [:]
+    )
+
+    init(
+        userAgent: String? = nil,
+        version: String? = nil,
+        os: String? = nil,
+        deviceID: String? = nil,
+        authMethods: [String]? = nil,
+        httpHeaders: [String: String]? = nil
+    ) {
+        let ua = userAgent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.userAgent = ua.isEmpty ? "AnyConnect" : ua
+        let ver = version?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.version = ver.isEmpty ? "v9.12-unknown" : ver
+        let dev = (deviceID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? (os?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "mac-intel"
+        self.deviceID = dev
+        let methods = (authMethods ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        self.authMethods = methods.isEmpty ? ["single-sign-on-v2"] : methods
+        self.httpHeaders = httpHeaders ?? [:]
+    }
+}
 
 struct SAMLFlowResult {
     let samlURL: String
@@ -8,34 +45,73 @@ struct SAMLFlowResult {
     let serverHost: String  // after redirects
 }
 
-/// Step 1: POST to ASA → get SAML login URL + opaque data.
-func fetchSAMLConfig(server: String) -> SAMLFlowResult? {
+private func xmlEscape(_ value: String) -> String {
+    return value
+        .replacingOccurrences(of: "&", with: "&amp;")
+        .replacingOccurrences(of: "<", with: "&lt;")
+        .replacingOccurrences(of: ">", with: "&gt;")
+        .replacingOccurrences(of: "\"", with: "&quot;")
+        .replacingOccurrences(of: "'", with: "&apos;")
+}
+
+private func normalizeServerTarget(_ raw: String) -> (url: String, hostPath: String) {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://") {
+        let stripped = trimmed
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+        return (trimmed, stripped)
+    }
+    return ("https://\(trimmed)", trimmed)
+}
+
+private func extraHeaderCurlArgs(_ headers: [String: String]) -> [String] {
+    var args: [String] = []
+    for (name, value) in headers.sorted(by: { $0.key < $1.key }) {
+        let k = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty, !v.isEmpty,
+              !k.contains("\r"), !k.contains("\n"),
+              !v.contains("\r"), !v.contains("\n") else { continue }
+        args.append(contentsOf: ["-H", "\(k): \(v)"])
+    }
+    return args
+}
+
+/// Step 1: POST to gateway -> get SAML login URL + opaque data.
+func fetchSAMLConfig(server: String, mimicry: SAMLClientMimicry = .defaultMimicry) -> SAMLFlowResult? {
+    let normalized = normalizeServerTarget(server)
+    let methodsXML = mimicry.authMethods
+        .map { "<auth-method>\(xmlEscape($0))</auth-method>" }
+        .joined()
     let initXML = """
     <?xml version="1.0" encoding="UTF-8"?>
     <config-auth client="vpn" type="init" aggregate-auth-version="2">\
-    <version who="vpn">v9.12-unknown</version>\
-    <device-id>mac-intel</device-id>\
-    <capabilities><auth-method>single-sign-on-v2</auth-method></capabilities>\
-    <group-access>https://\(server)</group-access>\
+    <version who="vpn">\(xmlEscape(mimicry.version))</version>\
+    <device-id>\(xmlEscape(mimicry.deviceID))</device-id>\
+    <capabilities>\(methodsXML)</capabilities>\
+    <group-access>\(xmlEscape(normalized.url))</group-access>\
     </config-auth>
     """
 
-    // Step 1a: POST, don't follow redirects — just get Location header
-    var targetURL = "https://\(server)"
-    var finalHost = server
+    var targetURL = normalized.url
+    var finalHost = normalized.hostPath
+    let customHeaders = extraHeaderCurlArgs(mimicry.httpHeaders)
 
+    // Step 1a: POST without following redirects to capture Location header.
     let headProcess = Process()
     headProcess.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-    headProcess.arguments = [
-        "-s", "-D", "-",  // dump headers
-        "-o", "/dev/null", // discard body
+    var headArgs = [
+        "-s", "-D", "-",
+        "-o", "/dev/null",
         "-X", "POST",
-        "-H", "User-Agent: AnyConnect",
+        "-H", "User-Agent: \(mimicry.userAgent)",
         "-H", "Content-Type: application/xml; charset=utf-8",
         "-H", "X-Aggregate-Auth: 1",
-        "-d", initXML,
-        targetURL
     ]
+    headArgs.append(contentsOf: customHeaders)
+    headArgs.append(contentsOf: ["-d", initXML, targetURL])
+    headProcess.arguments = headArgs
 
     let headPipe = Pipe()
     headProcess.standardOutput = headPipe
@@ -61,23 +137,24 @@ func fetchSAMLConfig(server: String) -> SAMLFlowResult? {
                 let path = url.path.isEmpty ? "" : url.path
                 finalHost = host + path
             }
-            printInfo("ASA redirected to: \(finalHost)")
+            printInfo("gateway redirected to: \(sanitizeLogURL(targetURL))")
         }
     }
 
-    // Step 1b: POST to the final URL (after redirect)
+    // Step 1b: POST to the final URL (after redirect).
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-    process.arguments = [
+    var postArgs = [
         "-s",
         "-X", "POST",
-        "-H", "User-Agent: AnyConnect",
+        "-H", "User-Agent: \(mimicry.userAgent)",
         "-H", "Content-Type: application/xml; charset=utf-8",
         "-H", "X-Aggregate-Auth: 1",
         "-H", "X-Transcend-Version: 1",
-        "-d", initXML,
-        targetURL
     ]
+    postArgs.append(contentsOf: customHeaders)
+    postArgs.append(contentsOf: ["-d", initXML, targetURL])
+    process.arguments = postArgs
 
     let pipe = Pipe()
     process.standardOutput = pipe
@@ -94,68 +171,69 @@ func fetchSAMLConfig(server: String) -> SAMLFlowResult? {
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     let response = String(data: data, encoding: .utf8) ?? ""
 
-    // Extract SAML URL from XML
     guard let samlURLMatch = response.range(of: "<sso-v2-login>", options: .literal),
           let samlURLEnd = response.range(of: "</sso-v2-login>", options: .literal) else {
-        printError("no sso-v2-login found in ASA response")
+        printError("no sso-v2-login found in gateway response")
         return nil
     }
     let samlURL = String(response[samlURLMatch.upperBound..<samlURLEnd.lowerBound])
         .replacingOccurrences(of: "&#x26;", with: "&")
         .replacingOccurrences(of: "&amp;", with: "&")
 
-    // Extract opaque block
     guard let opaqueStart = response.range(of: "<opaque", options: .literal),
           let opaqueEnd = response.range(of: "</opaque>", options: .literal) else {
-        printError("no opaque block found in ASA response")
+        printError("no opaque block found in gateway response")
         return nil
     }
     let opaqueXML = String(response[opaqueStart.lowerBound..<opaqueEnd.upperBound])
 
-    // Extract host from final redirect or opaque
-    if finalHost.contains("/") {
-        // Already has path
-    } else if let hostStart = response.range(of: "<host-name>"),
-              let hostEnd = response.range(of: "</host-name>") {
+    if !finalHost.contains("/"),
+       let hostStart = response.range(of: "<host-name>"),
+       let hostEnd = response.range(of: "</host-name>") {
         finalHost = String(response[hostStart.upperBound..<hostEnd.lowerBound])
     }
 
-    printInfo("SAML URL: \(samlURL.prefix(80))...")
-    printInfo("ASA host: \(finalHost)")
+    printInfo("SAML URL: \(sanitizeLogURL(samlURL))")
+    printInfo("gateway host: \(finalHost)")
 
     return SAMLFlowResult(samlURL: samlURL, opaqueXML: opaqueXML, serverHost: finalHost)
 }
 
-/// Step 3: POST SAML token back to ASA → get session cookie.
-func completeSAMLAuth(serverHost: String, opaqueXML: String, samlToken: String) -> (cookie: String, host: String)? {
+/// Step 3: POST SAML token back to gateway -> get session cookie.
+func completeSAMLAuth(
+    serverHost: String,
+    opaqueXML: String,
+    samlToken: String,
+    mimicry: SAMLClientMimicry = .defaultMimicry
+) -> (cookie: String, host: String)? {
     let replyXML = """
     <?xml version="1.0" encoding="UTF-8"?>
     <config-auth client="vpn" type="auth-reply" aggregate-auth-version="2">\
-    <version who="vpn">v9.12-unknown</version>\
-    <device-id>mac-intel</device-id>\
+    <version who="vpn">\(xmlEscape(mimicry.version))</version>\
+    <device-id>\(xmlEscape(mimicry.deviceID))</device-id>\
     <session-token/><session-id/>\
     \(opaqueXML)\
-    <auth><sso-token>\(samlToken)</sso-token></auth>\
+    <auth><sso-token>\(xmlEscape(samlToken))</sso-token></auth>\
     </config-auth>
     """
 
-    // POST to the ASA host (use the host from step 1 redirects)
     let baseHost = serverHost.components(separatedBy: "/").first ?? serverHost
     let path = serverHost.contains("/") ? "/" + serverHost.components(separatedBy: "/").dropFirst().joined(separator: "/") : ""
 
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-    process.arguments = [
+    var args = [
         "-s",
         "-X", "POST",
-        "-H", "User-Agent: AnyConnect",
+        "-H", "User-Agent: \(mimicry.userAgent)",
         "-H", "Content-Type: application/xml; charset=utf-8",
         "-H", "X-Aggregate-Auth: 1",
         "-H", "X-Transcend-Version: 1",
         "-H", "Cookie: acSamlv2Token=\(samlToken)",
-        "-d", replyXML,
-        "https://\(baseHost)\(path)"
     ]
+    args.append(contentsOf: extraHeaderCurlArgs(mimicry.httpHeaders))
+    args.append(contentsOf: ["-d", replyXML, "https://\(baseHost)\(path)"])
+    process.arguments = args
 
     let pipe = Pipe()
     process.standardOutput = pipe
@@ -172,21 +250,19 @@ func completeSAMLAuth(serverHost: String, opaqueXML: String, samlToken: String) 
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     let response = String(data: data, encoding: .utf8) ?? ""
 
-    // Extract session-token (this is the cookie for openconnect)
     if let tokenStart = response.range(of: "<session-token>"),
        let tokenEnd = response.range(of: "</session-token>") {
         let sessionToken = String(response[tokenStart.upperBound..<tokenEnd.lowerBound])
         if !sessionToken.isEmpty {
-            printInfo("got session token from ASA")
+            printInfo("got session token from gateway")
             return (cookie: sessionToken, host: baseHost)
         }
     }
 
-    // Maybe we got a webvpn cookie in the response
     if response.contains("webvpn") && response.contains("session-token") {
-        printError("ASA response has session info but couldn't parse it")
+        printError("gateway response has session info but could not be parsed")
     }
 
-    printError("ASA auth-reply failed. Response:\n\(response.prefix(500))")
+    printError("gateway auth-reply failed")
     return nil
 }

@@ -22,7 +22,7 @@ func TestRenderPreservesVLESSPQEncryptionAndRealityOptions(t *testing.T) {
 	}
 	profile := model.Profile{
 		UUID:        "00000000-0000-0000-0000-000000000000",
-		Host:        "sneakypeaky.fyi",
+		Host:        "vpn.example.com",
 		Port:        443,
 		Network:     "tcp",
 		Security:    "reality",

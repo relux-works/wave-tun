@@ -140,14 +140,17 @@ type ServerConfig struct {
 }
 
 type OpenConnectServerConfig struct {
-	ServerURL     string                              `json:"server_url,omitempty"`
-	Mode          string                              `json:"mode,omitempty"`
-	AuthMode      string                              `json:"auth_mode,omitempty"`
-	Auth          *openconnectcfg.AuthConfig          `json:"auth,omitempty"`
-	ClientMimicry *openconnectcfg.ClientMimicryConfig `json:"client_mimicry,omitempty"`
-	SplitInclude  *openconnectcfg.SplitIncludeConfig  `json:"split_include,omitempty"`
-	PAC           *openconnectcfg.PACConfig           `json:"pac,omitempty"`
-	CacheDir      string                              `json:"cache_dir,omitempty"`
+	ServerURL       string                              `json:"server_url,omitempty"`
+	Protocol        string                              `json:"protocol,omitempty"`
+	Mode            string                              `json:"mode,omitempty"`
+	AuthMode        string                              `json:"auth_mode,omitempty"`
+	CSD             *openconnectcfg.CSDConfig           `json:"csd,omitempty"`
+	ProfileScanDirs []string                            `json:"profile_scan_dirs,omitempty"`
+	Auth            *openconnectcfg.AuthConfig          `json:"auth,omitempty"`
+	ClientMimicry   *openconnectcfg.ClientMimicryConfig `json:"client_mimicry,omitempty"`
+	SplitInclude    *openconnectcfg.SplitIncludeConfig  `json:"split_include,omitempty"`
+	PAC             *openconnectcfg.PACConfig           `json:"pac,omitempty"`
+	CacheDir        string                              `json:"cache_dir,omitempty"`
 }
 type OpenConnectProfileConfig = openconnectcfg.ProfileConfig
 
@@ -938,6 +941,24 @@ func (c ProjectConfig) validateFlat() error {
 		if strings.ContainsFunc(rawURL, unicode.IsControl) {
 			return errors.New("openconnect.server_url contains control characters")
 		}
+		if err := openconnectcfg.ValidateProtocol(c.OpenConnect.Protocol); err != nil {
+			return err
+		}
+		if c.OpenConnect.CSD != nil {
+			if err := c.OpenConnect.CSD.Validate(); err != nil {
+				return err
+			}
+		}
+		for _, dir := range c.OpenConnect.ProfileScanDirs {
+			if strings.ContainsFunc(dir, unicode.IsControl) {
+				return errors.New("openconnect.profile_scan_dirs must not contain control characters")
+			}
+		}
+		if c.OpenConnect.Auth != nil && c.OpenConnect.Auth.Driver != nil {
+			if err := c.OpenConnect.Auth.Driver.Validate(); err != nil {
+				return err
+			}
+		}
 		if c.OpenConnect.PAC != nil {
 			if err := c.OpenConnect.PAC.Validate(); err != nil {
 				return err
@@ -1524,6 +1545,11 @@ func (c *ProjectConfig) resolveRelativePaths(baseDir string) {
 				server.OpenConnect.CacheDir = filepath.Join(baseDir, server.OpenConnect.CacheDir)
 			}
 			resolvePAC(server.OpenConnect.PAC)
+			server.OpenConnect.CSD = openconnectcfg.ResolveCSDPaths(server.OpenConnect.CSD, baseDir)
+			server.OpenConnect.ProfileScanDirs = openconnectcfg.ResolveScanDirs(server.OpenConnect.ProfileScanDirs, baseDir)
+			if server.OpenConnect.Auth != nil && server.OpenConnect.Auth.Driver != nil {
+				server.OpenConnect.Auth.Driver = openconnectcfg.ResolveAuthDriverPaths(server.OpenConnect.Auth.Driver, baseDir)
+			}
 		}
 		if server.Source.Auth != nil && server.Source.Auth.Path != "" && !filepath.IsAbs(server.Source.Auth.Path) && !strings.HasPrefix(server.Source.Auth.Path, "~/") {
 			server.Source.Auth.Path = filepath.Join(baseDir, server.Source.Auth.Path)
@@ -2372,6 +2398,8 @@ func cloneOpenConnectServerConfig(value *OpenConnectServerConfig) *OpenConnectSe
 		return nil
 	}
 	cp := *value
+	cp.CSD = openconnectcfg.CloneCSDConfig(value.CSD)
+	cp.ProfileScanDirs = cloneStrings(value.ProfileScanDirs)
 	if value.Auth != nil {
 		auth := *value.Auth
 		auth.FallbackServers = cloneStrings(auth.FallbackServers)
@@ -2379,6 +2407,7 @@ func cloneOpenConnectServerConfig(value *OpenConnectServerConfig) *OpenConnectSe
 			factor := *auth.SecondFactor
 			auth.SecondFactor = &factor
 		}
+		auth.Driver = openconnectcfg.CloneAuthDriverConfig(auth.Driver)
 		cp.Auth = &auth
 	}
 	if value.PAC != nil {

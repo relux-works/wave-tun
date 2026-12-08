@@ -12,13 +12,13 @@ import (
 func TestBuildTCPDumpCommand_SplitsFilter(t *testing.T) {
 	t.Parallel()
 
-	got := buildTCPDumpCommand("/usr/sbin/tcpdump", "lo0", "/tmp/cisco.pcap", "tcp and host 127.0.0.1 and port 60808", "alexis")
+	got := buildTCPDumpCommand("/usr/sbin/tcpdump", "lo0", "/tmp/cisco.pcap", "tcp and host 127.0.0.1 and port 60808", "operator")
 	want := []string{
 		"/usr/sbin/tcpdump",
 		"-i", "lo0",
 		"-s", "0",
 		"-U",
-		"-Z", "alexis",
+		"-Z", "operator",
 		"-w", "/tmp/cisco.pcap",
 		"tcp", "and", "host", "127.0.0.1", "and", "port", "60808",
 	}
@@ -30,14 +30,14 @@ func TestBuildTCPDumpCommand_SplitsFilter(t *testing.T) {
 func TestBuildTCPDumpCommand_EnablesApplePCAPNGForPktap(t *testing.T) {
 	t.Parallel()
 
-	got := buildTCPDumpCommand("/usr/sbin/tcpdump", "pktap,all", "/tmp/cisco.pcap", "tcp or udp", "alexis")
+	got := buildTCPDumpCommand("/usr/sbin/tcpdump", "pktap,all", "/tmp/cisco.pcap", "tcp or udp", "operator")
 	want := []string{
 		"/usr/sbin/tcpdump",
 		"-i", "pktap,all",
 		"-s", "0",
 		"-U",
 		"--apple-pcapng",
-		"-Z", "alexis",
+		"-Z", "operator",
 		"-w", "/tmp/cisco.pcap",
 		"tcp", "or", "udp",
 	}
@@ -96,7 +96,7 @@ func TestInterestingProcessLinesFromOutput_FiltersCiscoProcesses(t *testing.T) {
 	output := strings.Join([]string{
 		"101 1 101 00:00:01 /opt/cisco/anyconnect/bin/vpnagentd",
 		"102 1 102 00:00:01 /bin/zsh -lc sleep 1",
-		"103 1 103 00:00:01 /Users/alexis/.cisco/hostscan/bin64/cscan",
+		"103 1 103 00:00:01 /Users/operator/.cisco/hostscan/bin64/cscan",
 		"104 1 104 00:00:01 /Applications/Cisco/Cisco AnyConnect Secure Mobility Client.app/Contents/MacOS/Cisco AnyConnect Secure Mobility Client",
 		"105 1 105 00:00:01 /Applications/AnyConnect.app/Wrapper/AnyConnect.app/PlugIns/ACExtension.appex/ACExtension",
 	}, "\n")
@@ -104,7 +104,7 @@ func TestInterestingProcessLinesFromOutput_FiltersCiscoProcesses(t *testing.T) {
 	got := interestingProcessLinesFromOutput(output)
 	want := []string{
 		"101 1 101 00:00:01 /opt/cisco/anyconnect/bin/vpnagentd",
-		"103 1 103 00:00:01 /Users/alexis/.cisco/hostscan/bin64/cscan",
+		"103 1 103 00:00:01 /Users/operator/.cisco/hostscan/bin64/cscan",
 		"104 1 104 00:00:01 /Applications/Cisco/Cisco AnyConnect Secure Mobility Client.app/Contents/MacOS/Cisco AnyConnect Secure Mobility Client",
 		"105 1 105 00:00:01 /Applications/AnyConnect.app/Wrapper/AnyConnect.app/PlugIns/ACExtension.appex/ACExtension",
 	}
@@ -158,15 +158,15 @@ func TestFilterLoopbackLsofLines_KeepsLoopbackOnly(t *testing.T) {
 	output := strings.Join([]string{
 		"COMMAND    PID   USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME",
 		"vpnagentd  872   root    5u  IPv4 0x1      0t0  TCP 127.0.0.1:29754 (LISTEN)",
-		"curl      1412 alexis    7u  IPv4 0x2      0t0  TCP 10.0.0.5:51432->198.51.100.241:443 (ESTABLISHED)",
-		"helper    1550 alexis    9u  IPv6 0x3      0t0  TCP [::1]:5000->[::1]:6000 (ESTABLISHED)",
+		"curl      1412 operator    7u  IPv4 0x2      0t0  TCP 10.0.0.5:51432->198.51.100.241:443 (ESTABLISHED)",
+		"helper    1550 operator    9u  IPv6 0x3      0t0  TCP [::1]:5000->[::1]:6000 (ESTABLISHED)",
 	}, "\n")
 
 	got := filterLoopbackLsofLines(output)
 	want := []string{
 		"COMMAND    PID   USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME",
 		"vpnagentd  872   root    5u  IPv4 0x1      0t0  TCP 127.0.0.1:29754 (LISTEN)",
-		"helper    1550 alexis    9u  IPv6 0x3      0t0  TCP [::1]:5000->[::1]:6000 (ESTABLISHED)",
+		"helper    1550 operator    9u  IPv6 0x3      0t0  TCP [::1]:5000->[::1]:6000 (ESTABLISHED)",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("filterLoopbackLsofLines() = %#v, want %#v", got, want)
@@ -197,7 +197,7 @@ func TestNormalizeLsofSocketOutput_StripsVolatileColumns(t *testing.T) {
 	output := strings.Join([]string{
 		"COMMAND    PID   USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME",
 		"vpnagentd  872   root    5u  IPv4 0x1      0t0  TCP 127.0.0.1:29754 (LISTEN)",
-		"vpn       2910 alexis   23u  IPv4 0x2      0t0  TCP 127.0.0.1:62824->127.0.0.1:29754 (ESTABLISHED)",
+		"vpn       2910 operator   23u  IPv4 0x2      0t0  TCP 127.0.0.1:62824->127.0.0.1:29754 (ESTABLISHED)",
 	}, "\n")
 
 	got := normalizeLsofSocketOutput(output)

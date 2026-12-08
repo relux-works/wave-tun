@@ -1083,7 +1083,7 @@ func TestParseRunOptionsUsesServerSpecificClientMimicry(t *testing.T) {
         "user_agent": "AnyConnect",
         "version": "4.10.08029",
         "os": "mac-intel",
-        "local_hostname": "Alexis-M1-Max",
+        "local_hostname": "workstation-1",
         "auth_methods": ["single-sign-on-v2", "single-sign-on-external-browser"],
         "http_headers": {
           "X-Support-HTTP-Auth": "true"
@@ -1114,8 +1114,8 @@ func TestParseRunOptionsUsesServerSpecificClientMimicry(t *testing.T) {
 	if options.clientMimicry.Version != "4.10.08029" {
 		t.Fatalf("Version = %q, want 4.10.08029", options.clientMimicry.Version)
 	}
-	if options.clientMimicry.LocalHostname != "Alexis-M1-Max" {
-		t.Fatalf("LocalHostname = %q, want Alexis-M1-Max", options.clientMimicry.LocalHostname)
+	if options.clientMimicry.LocalHostname != "workstation-1" {
+		t.Fatalf("LocalHostname = %q, want workstation-1", options.clientMimicry.LocalHostname)
 	}
 	if !reflect.DeepEqual(options.clientMimicry.AuthMethods, []string{"single-sign-on-v2", "single-sign-on-external-browser"}) {
 		t.Fatalf("AuthMethods = %#v", options.clientMimicry.AuthMethods)
@@ -1301,7 +1301,7 @@ func TestParseRunOptionsUsesServerOverridesResolvedFromDefaultProfile(t *testing
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
 
-	profileDir := filepath.Join(homeDir, "Downloads", "cisco-anyconnect-profiles", "profiles")
+	profileDir := filepath.Join(homeDir, "custom-vpn-profiles")
 	if err := os.MkdirAll(profileDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll(profileDir) error = %v", err)
 	}
