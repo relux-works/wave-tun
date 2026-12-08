@@ -3,8 +3,8 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `axiloom spec sync --commit`.
 
 - **Project:** `WaveTun` (`proj_cekgqm644n6agzx4q63hyyd5tu`)
-- **Board Sequence (`board_seq`):** `499`
-- **Published Nodes:** `15` (`14` epistemic edges)
+- **Board Sequence (`board_seq`):** `505`
+- **Published Nodes:** `17` (`16` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
 ## Table of Contents & Status
@@ -19,6 +19,7 @@
 | [SPEC-005](./specs/SPEC-005.md) | `spec` | `accepted` | `supported` | r5 (`rev_6k2v2jjf73ekag2cxqua5nn73u`) | SPEC-005: Amnezia Protocol Ingestion, Credential Store Custody, Country Aliasing, and WaveTun CLI Compatibility |
 | [SPEC-006](./specs/SPEC-006.md) | `spec` | `accepted` | `supported` | r3 (`rev_z4bmgrbumfdklmtzqtvwc5x3im`) | SPEC-006: Unified WaveTun Stack Coordinator, Thin Primitive Helper, Provider Plugins, and Diagnostics (doctor/trace) |
 | [SPEC-007](./specs/SPEC-007.md) | `spec` | `accepted` | `supported` | r3 (`rev_bprznqyl4upenhfn257sd7bifm`) | SPEC-007: Algebraic Composite Predicate DSL, Single-Source-of-Truth Config, and Agent-Facing Configurator Surface |
+| [SPEC-008](./specs/SPEC-008.md) | `spec` | `accepted` | `supported` | r1 (`rev_ob33ahwa3o3v3o6lkc4tsijgte`) | SPEC-008: Pluggable Auth Driver Protocol (wave-tun-auth-provider/v1) and Config-Driven OpenConnect Productization |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r1 (`rev_lng6gozyflbb32m3rhjyo2s4sm`) | CONF-001: TUN Stack Enum, MTU Bounds, and Byte-Verified TLS Stream Pattern Conformance Suite |
 | [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r1 (`rev_rdeagciu62teyvetxww6xn3y4e`) | CONF-002: Privileged vpn-core RPC Auth, Digest Framing, Quarantine, Maintenance Lease, and Process Identity Conformance Suite |
 | [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `supported` | r1 (`rev_mm324o743hsbustudgtbtiyv2i`) | CONF-003: Composed Split-Horizon DNS, Loop-Free Direct Resolver, PAC Rewrite, and SSH Transport Conformance Suite |
@@ -26,3 +27,4 @@
 | [CONF-005](./specs/CONF-005.md) | `conformance` | `accepted` | `supported` | r1 (`rev_v2h63ltmik3xtyjxpdtkjq5eie`) | CONF-005: Amnezia Protocol Decoder, Gateway API v2 Envelope, SecretStore Custody, and Userspace AWG Proxy Conformance Suite |
 | [CONF-006](./specs/CONF-006.md) | `conformance` | `accepted` | `supported` | r1 (`rev_somsmivu5zk7qcw3cttysxs7tm`) | CONF-006: Unified Stack Coordinator, Sibling-Safe Auto-Reconnect, Tool Preflight, and Doctor/Trace Diagnostics Conformance Suite |
 | [CONF-007](./specs/CONF-007.md) | `conformance` | `accepted` | `supported` | r1 (`rev_7svpklijh5ehvz3jna3kmvgc7y`) | CONF-007: Algebraic Predicate DSL Parser, Sing-Box Logical Compiler, Acyclic Catalog, and Configurator Surface Conformance Suite |
+| [CONF-008](./specs/CONF-008.md) | `conformance` | `accepted` | `supported` | r1 (`rev_qn4ktkoigqq2sdyxc5jfhscyza`) | CONF-008: Auth Driver Protocol v1, Config-Driven OpenConnect, CSD Mode, and Zero-Argv-Secret Conformance Suite |

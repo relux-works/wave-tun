@@ -1,5 +1,5 @@
 {
-  "board_seq": 499,
+  "board_seq": 505,
   "edges": [
     {
       "kind": "supports",
@@ -30,6 +30,11 @@
       "kind": "supports",
       "source": "AXIOM-001",
       "target": "SPEC-006"
+    },
+    {
+      "kind": "supports",
+      "source": "AXIOM-001",
+      "target": "SPEC-008"
     },
     {
       "kind": "supports",
@@ -70,6 +75,11 @@
       "kind": "supports",
       "source": "SPEC-007",
       "target": "CONF-007"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-008",
+      "target": "CONF-008"
     }
   ],
   "nodes": [
@@ -170,6 +180,18 @@
       "type": "spec"
     },
     {
+      "depth": 1,
+      "entity_id": "ent_tvxegzcsyngj3e3l2lrxiu75se",
+      "file": "specs/SPEC-008.md",
+      "key": "SPEC-008",
+      "rev_id": "rev_ob33ahwa3o3v3o6lkc4tsijgte",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "SPEC-008: Pluggable Auth Driver Protocol (wave-tun-auth-provider/v1) and Config-Driven OpenConnect Productization",
+      "type": "spec"
+    },
+    {
       "depth": 2,
       "entity_id": "ent_cw2bqyop653iyw2qkohbhlvj2y",
       "file": "specs/CONF-001.md",
@@ -252,6 +274,18 @@
       "support_state": "supported",
       "title": "CONF-007: Algebraic Predicate DSL Parser, Sing-Box Logical Compiler, Acyclic Catalog, and Configurator Surface Conformance Suite",
       "type": "conformance"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_u3aj3xp3xq6ygvfeytbdauhguu",
+      "file": "specs/CONF-008.md",
+      "key": "CONF-008",
+      "rev_id": "rev_qn4ktkoigqq2sdyxc5jfhscyza",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "CONF-008: Auth Driver Protocol v1, Config-Driven OpenConnect, CSD Mode, and Zero-Argv-Secret Conformance Suite",
+      "type": "conformance"
     }
   ],
   "project_id": "proj_cekgqm644n6agzx4q63hyyd5tu",
@@ -260,14 +294,14 @@
   "schema": "axiloom-spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 15
+      "accepted": 17
     },
     "by_type": {
       "axiom": 1,
-      "conformance": 7,
-      "spec": 7
+      "conformance": 8,
+      "spec": 8
     },
-    "support_edges": 14,
-    "total_nodes": 15
+    "support_edges": 16,
+    "total_nodes": 17
   }
 }
