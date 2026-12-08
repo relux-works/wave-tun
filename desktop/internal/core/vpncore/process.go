@@ -90,37 +90,10 @@ func CleanupResolvers(cfg ServiceConfig) error {
 }
 
 // RestoreIdleHostState runs vpn-core's unified idempotent host-state restoration
-// (DNS handoff journal, AutoProxy PAC backup, and managed /etc/resolver/* files)
-// without modifying fail-closed PF enforcement.
+// (legacy fail-closed PF purge, dirty DNS/PAC restore, marked /etc/resolver/*,
+// and stale scutil keys).
 func RestoreIdleHostState(cfg ServiceConfig) error {
 	return CleanupResolvers(cfg)
-}
-
-// ApplyFailClosed asks the helper to enforce the fail-closed anchor.
-func ApplyFailClosed(cfg ServiceConfig, interfaces, table []string) error {
-	_, err := callPrimitiveOrLegacy(cfg, Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "apply", FailClosed: &FailClosedRequest{Interfaces: append([]string(nil), interfaces...), Table: append([]string(nil), table...)}}}, Request{Action: "failclosed.apply", FailClosed: &FailClosedRequest{
-		Interfaces: append([]string(nil), interfaces...), Table: append([]string(nil), table...),
-	}}, nil)
-	return err
-}
-
-// ClearFailClosed removes the fail-closed anchor and keeps it off after reboot.
-// It never touches the tunnel.
-func ClearFailClosed(cfg ServiceConfig) error {
-	_, err := callPrimitiveOrLegacy(cfg, Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "clear"}}, Request{Action: "failclosed.clear"}, nil)
-	return err
-}
-
-// FailClosedState reports the helper's fail-closed state without changing it.
-func FailClosedState(cfg ServiceConfig) (FailClosedStatus, error) {
-	response, err := callPrimitiveOrLegacy(cfg, Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "status"}}, Request{Action: "failclosed.status"}, nil)
-	if err != nil {
-		return FailClosedStatus{}, err
-	}
-	if response.FailClosed == nil {
-		return FailClosedStatus{}, errors.New("vpn core did not return fail-closed status")
-	}
-	return *response.FailClosed, nil
 }
 
 func StartTCPDump(cfg ServiceConfig, interfaceName string, filter []string, applePCAPNG, runAsUser bool) (int, string, error) {

@@ -89,29 +89,10 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 	if strings.TrimSpace(profile.ID) != "" {
 		activeIdents = append(activeIdents, strings.TrimSpace(profile.ID))
 	}
-	var guardBlockDomains, guardBlockCIDRs []string
-	if cfg.FailClosed != nil {
-		if fcPolicy, fcErr := cfg.FailClosedPolicy(); fcErr == nil && fcPolicy.Enabled {
-			for _, svc := range fcPolicy.Services {
-				if len(svc.AllowedTunnels) == 0 {
-					continue
-				}
-				if len(activeIdents) > 0 && !svc.AllowsTunnel(activeIdents...) {
-					guardBlockDomains = appendUniqueStrings(guardBlockDomains, svc.Domains...)
-					guardBlockDomains = appendUniqueStrings(guardBlockDomains, svc.Hosts...)
-					guardBlockCIDRs = appendUniqueStrings(guardBlockCIDRs, svc.CIDRs...)
-				} else {
-					bypassExcludes = appendUniqueStrings(bypassExcludes, svc.Domains...)
-					bypassExcludes = appendUniqueStrings(bypassExcludes, svc.Hosts...)
-				}
-			}
-		}
-	}
 	dslBundle, err := CompileConfigDSL(cfg, activeIdents, mode == config.RenderModeTun)
 	if err != nil {
 		return nil, err
 	}
-	useGuardBlock := len(guardBlockDomains) > 0 || len(guardBlockCIDRs) > 0
 	overlayDNS := normalizeOverlayDNS(options.OverlayDNS)
 	useOverlayDNS := mode == config.RenderModeTun && overlayDNS != nil
 	proxyResolver := cfg.ProxyResolver()
@@ -217,24 +198,12 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 		dnsServers = append(dnsServers, dnsOverlayServer)
 	}
 	dnsRules := []any{}
-	if useGuardBlock && len(guardBlockDomains) > 0 {
-		dnsRules = append(dnsRules, map[string]any{
-			"rule_set": []string{"guard-block"},
-			"action":   "reject",
-		})
-	}
-	if len(dslBundle.GuardBlockDNSRules) > 0 {
-		dnsRules = append(dnsRules, dslBundle.GuardBlockDNSRules...)
-	}
 	if useBypassExcludeDNSRules {
 		dnsRules = append(dnsRules, map[string]any{
 			"rule_set": []string{"proxy-exceptions"},
 			"action":   "route",
 			"server":   "dns-proxy",
 		})
-	}
-	if len(dslBundle.GuardProxyDNSRules) > 0 {
-		dnsRules = append(dnsRules, dslBundle.GuardProxyDNSRules...)
 	}
 	if useOverlayDNS {
 		if useOverlayBypassDNSRules {
@@ -286,28 +255,6 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 		})
 	}
 
-	if useGuardBlock {
-		ruleEntry := map[string]any{}
-		if len(guardBlockDomains) > 0 {
-			ruleEntry["domain_suffix"] = guardBlockDomains
-		}
-		if len(guardBlockCIDRs) > 0 {
-			ruleEntry["ip_cidr"] = guardBlockCIDRs
-		}
-		routeRuleSet = append(routeRuleSet, map[string]any{
-			"type":  "inline",
-			"tag":   "guard-block",
-			"rules": []any{ruleEntry},
-		})
-		routeRules = append(routeRules, map[string]any{
-			"rule_set": []string{"guard-block"},
-			"action":   "reject",
-		})
-	}
-	if len(dslBundle.GuardBlockRouteRules) > 0 {
-		routeRules = append(routeRules, dslBundle.GuardBlockRouteRules...)
-	}
-
 	if useBypassExcludes {
 		routeRuleSet = append([]any{
 			map[string]any{
@@ -325,9 +272,6 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 			"action":   "route",
 			"outbound": "proxy",
 		})
-	}
-	if len(dslBundle.GuardProxyRouteRules) > 0 {
-		routeRules = append(routeRules, dslBundle.GuardProxyRouteRules...)
 	}
 
 	if useOverlayDNS {

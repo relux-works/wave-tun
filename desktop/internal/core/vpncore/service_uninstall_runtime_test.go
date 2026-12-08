@@ -12,8 +12,6 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
 )
 
 func TestUninstallServiceRemovesRootOwnedRuntimeAfterForget(t *testing.T) {
@@ -40,8 +38,8 @@ func TestUninstallServiceRemovesRootOwnedRuntimeAfterForget(t *testing.T) {
 		{"rm", "-rf", quarantine},
 		{"rm", "-rf", cfg.HelperDir, privateSocketDir(cfg)},
 		// Fail-closed cleanup runs last, after the daemon is gone.
-		{"cat", failClosedStatePathVPNCore},
-		{"/sbin/pfctl", "-a", failclosed.AnchorName, "-F", "all"},
+		{"cat", legacyFailClosedStatePathVPNCore},
+		{"/sbin/pfctl", "-a", legacyFailClosedAnchorVPNCore, "-F", "all"},
 	}
 	if !reflect.DeepEqual(commands.calls, want) {
 		t.Fatalf("commands = %v, want %v", commands.calls, want)
@@ -163,8 +161,8 @@ func TestUninstallServiceEmptyRuntimePreservesCommands(t *testing.T) {
 		{"launchctl", "print", launchctlTarget(cfg.Label)},
 		{"rm", "-f", cfg.PlistPath, cfg.SocketPath},
 		{"rm", "-rf", cfg.HelperDir, privateSocketDir(cfg)},
-		{"cat", failClosedStatePathVPNCore},
-		{"/sbin/pfctl", "-a", failclosed.AnchorName, "-F", "all"},
+		{"cat", legacyFailClosedStatePathVPNCore},
+		{"/sbin/pfctl", "-a", legacyFailClosedAnchorVPNCore, "-F", "all"},
 	}
 	if !reflect.DeepEqual(commands.calls, want) {
 		t.Fatalf("commands = %v, want %v", commands.calls, want)
@@ -390,10 +388,10 @@ func withRuntimeUninstallCommands(t *testing.T, configs ...ServiceConfig) *runti
 		}
 		// Fail-closed cleanup after the services are gone: no state in these fixtures, so the read
 		// fails and the flush of the absent anchor is attempted and ignored. Anything else stays fatal.
-		if reflect.DeepEqual(command, []string{"cat", failClosedStatePathVPNCore}) {
+		if reflect.DeepEqual(command, []string{"cat", legacyFailClosedStatePathVPNCore}) {
 			return nil, errors.New("no such file")
 		}
-		if reflect.DeepEqual(command, []string{"/sbin/pfctl", "-a", failclosed.AnchorName, "-F", "all"}) {
+		if reflect.DeepEqual(command, []string{"/sbin/pfctl", "-a", legacyFailClosedAnchorVPNCore, "-F", "all"}) {
 			return nil, nil
 		}
 		for _, quarantine := range commands.quarantines {

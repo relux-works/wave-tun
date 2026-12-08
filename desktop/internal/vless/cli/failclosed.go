@@ -6,497 +6,135 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"regexp"
-	"sort"
+	"slices"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
 	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 )
 
-// Injection points for tests. None of them starts, stops or reconfigures a tunnel.
-var (
-	failClosedApplyCLI  = vpncore.ApplyFailClosed
-	failClosedClearCLI  = vpncore.ClearFailClosed
-	failClosedStatusCLI = vpncore.FailClosedState
-	failClosedLookupCLI = func(ctx context.Context, host string) ([]netip.Addr, error) {
-		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	}
-	// failClosedTunnelLookupCLI resolves through the tunnel's DNS (sing-box
-	// hijacks DNS sent into the TUN, so any address routed into it answers).
-	failClosedTunnelLookupCLI = func(ctx context.Context, server netip.AddrPort, host string) ([]netip.Addr, error) {
-		r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "udp", server.String())
-		}}
-		return r.LookupNetIP(ctx, "ip", host)
-	}
-	failClosedInterfacesCLI  = listInterfaces
-	failClosedHelperReadyCLI = func() bool { return vpncore.Available(vpncore.DefaultServiceConfig()) }
-	failClosedNowCLI         = time.Now
-	failClosedTablePathCLI   = func() string {
-		if root := userCacheRootCLI(); root != "" {
-			return filepath.Join(root, "vless-tun", "failclosed-table.json")
-		}
-		return ""
-	}
-)
-
-type ifaceInfo struct {
-	Name string
-	Up   bool
+type failClosedRaw struct {
+	Enabled               *bool
+	Name                  string
+	Services              []json.RawMessage
+	Domains, Hosts, CIDRs []string
 }
 
-func listInterfaces() ([]ifaceInfo, error) {
-	ifs, err := net.Interfaces()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]ifaceInfo, 0, len(ifs))
-	for _, i := range ifs {
-		out = append(out, ifaceInfo{Name: i.Name, Up: i.Flags&net.FlagUp != 0})
-	}
-	return out, nil
+var failClosedCatalog = map[string][2][]string{
+	"codex":       {{"openai.com", "chatgpt.com", "api.openai.com", "auth.openai.com", "api.chatgpt.com", "ab.chatgpt.com", "oaistatic.com", "persistent.oaistatic.com", "oaiusercontent.com"}, nil},
+	"claude":      {{"anthropic.com", "api.anthropic.com", "claude.ai", "claude.com", "console.anthropic.com", "mcp-proxy.anthropic.com", "platform.claude.com", "downloads.claude.ai"}, {"160.79.104.0/23"}},
+	"google":      {{"generativelanguage.googleapis.com", "aiplatform.googleapis.com", "gemini.google.com", "aistudio.google.com", "accounts.google.com", "oauth2.googleapis.com"}, nil},
+	"antigravity": {{"cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "aicode.googleapis.com", "oauth2.googleapis.com", "antigravity.google"}, nil},
 }
+var failClosedLookupCLI, failClosedApplyCLI, failClosedClearCLI, failClosedStatusCLI = net.DefaultResolver.LookupNetIP, vpncore.ApplyPFAnchor, vpncore.ClearPFAnchor, vpncore.QueryPFAnchorStatus
 
-func userCacheRootCLI() string {
-	if value := os.Getenv("XDG_CACHE_HOME"); value != "" {
-		return value
+func parseFailClosedSpec(raw json.RawMessage) (bool, []string, []string, error) {
+	var doc failClosedRaw
+	if strings.TrimSpace(string(raw)) != "" && json.Unmarshal(raw, &doc) != nil {
+		return false, nil, nil, errors.New("invalid fail_closed config")
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, ".cache")
+	hosts, cidrs := doc.Hosts, doc.CIDRs
+	for _, item := range doc.Services {
+		var o failClosedRaw
+		if json.Unmarshal(item, &o.Name) != nil && json.Unmarshal(item, &o) != nil {
+			return false, nil, nil, errors.New("invalid fail_closed service entry")
+		}
+		d := failClosedCatalog[strings.ToLower(strings.TrimSpace(o.Name))]
+		hosts, cidrs = append(append(append(hosts, d[0]...), o.Domains...), o.Hosts...), append(append(cidrs, d[1]...), o.CIDRs...)
 	}
-	return ""
+	if doc.Services == nil && len(hosts) == 0 && len(cidrs) == 0 {
+		hosts, cidrs = failClosedCatalog["codex"][0], failClosedCatalog["codex"][1]
+	}
+	return doc.Enabled != nil && *doc.Enabled, hosts, cidrs, nil
 }
-
-var physicalIfaceCLI = regexp.MustCompile(`^(en|bridge)[0-9]{1,3}$`)
-
-// tunnelDNSServer returns the peer address of the first IPv4 TUN prefix
-// (for example 172.19.0.2 for 172.19.0.1/30): it is routed into the TUN, where
-// sing-box answers DNS.
-func tunnelDNSServer(tunAddresses []string) (netip.AddrPort, bool) {
-	for _, a := range tunAddresses {
-		p, err := netip.ParsePrefix(strings.TrimSpace(a))
-		if err != nil || !p.Addr().Is4() {
-			continue
-		}
-		peer := p.Addr().Next()
-		if !p.Contains(peer) {
-			continue
-		}
-		return netip.AddrPortFrom(peer, 53), true
+func resolveFailClosedEntries(ctx context.Context, cacheDir string, hosts, cidrs []string) ([]string, error) {
+	cgnat, bench, set, cachePath, rawList := netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("198.18.0.0/15"), map[string]struct{}{}, "", append([]string(nil), cidrs...)
+	cands := []string{filepath.Join(firstNonEmptyLocal(os.Getenv("XDG_CACHE_HOME"), filepath.Join(os.Getenv("HOME"), ".cache")), "vless-tun", "failclosed-table.json")}
+	if dir := strings.TrimSpace(cacheDir); dir != "" {
+		cachePath, cands = filepath.Join(dir, "failclosed-cache.json"), append([]string{filepath.Join(dir, "failclosed-cache.json"), filepath.Join(dir, "failclosed-table.json")}, cands...)
 	}
-	return netip.AddrPort{}, false
-}
-
-func (a *App) runFailClosed(args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(a.stderr, "usage: vless-tun failclosed status|apply|off [--config path]")
-		fmt.Fprintf(a.stderr, "emergency, if the helper does not answer: sudo pfctl -a %s -F all, then vless-tun failclosed off\n", failclosed.AnchorName)
-		return 2
-	}
-	sub := args[0]
-	fs := flag.NewFlagSet("failclosed "+sub, flag.ContinueOnError)
-	fs.SetOutput(a.stderr)
-	configPath := fs.String("config", "", "Path to config file")
-	if err := fs.Parse(args[1:]); err != nil {
-		return 2
-	}
-	switch sub {
-	case "off":
-		// Rollback in one command: clears the anchor and the pf token in the
-		// helper. Never touches sing-box, its routes or DNS.
-		if *configPath != "" {
-			_, _, _ = config.SetFailClosedEnabled(*configPath, false)
-		}
-		if err := failClosedClearCLI(vpncore.DefaultServiceConfig()); err != nil {
-			fmt.Fprintf(a.stderr, "failclosed off failed: %v\nemergency: sudo pfctl -a %s -F all, then run vless-tun failclosed off again once the helper answers\n", err, failclosed.AnchorName)
-			return 1
-		}
-		fmt.Fprintln(a.stdout, "fail_closed: off (anchor cleared, pf token released; stays off after reboot until the next apply)")
-		fmt.Fprintln(a.stdout, "to keep it off when the tunnel is next applied, set \"fail_closed\": {\"enabled\": false} in the config")
-		return 0
-	case "on":
-		return a.runGuardToggle(true, *configPath)
-	case "status", "apply":
-	default:
-		fmt.Fprintf(a.stderr, "unknown failclosed command %q; use status, apply, on or off\n", sub)
-		return 2
-	}
-	cfg, err := loadConfig(*configPath)
-	if err != nil {
-		fmt.Fprintf(a.stderr, "failclosed %s failed: %v\n", sub, err)
-		return 1
-	}
-	policy, err := cfg.FailClosedPolicy()
-	if err != nil {
-		fmt.Fprintf(a.stderr, "failclosed %s failed: %v\n", sub, err)
-		return 1
-	}
-	ifs, err := failClosedInterfacesCLI()
-	if err != nil {
-		fmt.Fprintf(a.stderr, "failclosed %s failed: %v\n", sub, err)
-		return 1
-	}
-	tunnelUp := false
-	var physical []string
-	for _, i := range ifs {
-		if i.Name == policy.TunnelInterface && i.Up {
-			tunnelUp = true
-		}
-		if physicalIfaceCLI.MatchString(i.Name) && i.Up {
-			physical = append(physical, i.Name)
-		}
-	}
-	sort.Strings(physical)
-	if sub == "status" {
-		return a.printFailClosedStatus(policy, tunnelUp)
-	}
-	dnsServer, _ := tunnelDNSServer(cfg.TunAddresses())
-	summary, err := a.applyFailClosedPolicy(policy, tunnelUp, physical, dnsServer)
-	if err != nil {
-		fmt.Fprintf(a.stderr, "failclosed apply failed: %v\nthe tunnel was not touched\n", err)
-		return 1
-	}
-	fmt.Fprintln(a.stdout, summary)
-	return 0
-}
-
-// applyFailClosedPolicy applies an enabled policy or clears a disabled one.
-// It never touches the tunnel.
-func (a *App) applyFailClosedPolicy(policy failclosed.Policy, tunnelUp bool, physical []string, tunnelDNS netip.AddrPort) (string, error) {
-	if !policy.Enabled {
-		if err := failClosedClearCLI(vpncore.DefaultServiceConfig()); err != nil {
-			return "", err
-		}
-		return "fail_closed: disabled in config; anchor cleared", nil
-	}
-	table, err := a.refreshFailClosedTable(policy, tunnelUp, tunnelDNS)
-	if err != nil {
-		return "", err
-	}
-	if err := failClosedApplyCLI(vpncore.DefaultServiceConfig(), physical, table); err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("fail_closed: active services=%s addresses=%d physical=%s tunnel=%s",
-		serviceNames(policy), len(table), strings.Join(physical, ","), upDown(tunnelUp)), nil
-}
-
-// refreshFailClosedAfterStart refreshes the address table once the tunnel is
-// up (start or reconnect through the helper). Best effort: a failure is a
-// warning and never affects the session that just started. A disabled policy
-// is left alone here; 'failclosed apply' or 'off' change it explicitly.
-func (a *App) refreshFailClosedAfterStart(policy failclosed.Policy, err error, tunAddresses []string) {
-	if err != nil {
-		fmt.Fprintf(a.stderr, "warning: fail_closed not refreshed: %v\n", err)
-		return
-	}
-	if !policy.Enabled {
-		return
-	}
-	ifs, ierr := failClosedInterfacesCLI()
-	if ierr != nil {
-		fmt.Fprintf(a.stderr, "warning: fail_closed not refreshed: %v\n", ierr)
-		return
-	}
-	tunnelUp, physical := false, []string(nil)
-	for _, i := range ifs {
-		if i.Name == policy.TunnelInterface && i.Up {
-			tunnelUp = true
-		}
-		if physicalIfaceCLI.MatchString(i.Name) && i.Up {
-			physical = append(physical, i.Name)
-		}
-	}
-	sort.Strings(physical)
-	dnsServer, _ := tunnelDNSServer(tunAddresses)
-	summary, aerr := a.applyFailClosedPolicy(policy, tunnelUp, physical, dnsServer)
-	if aerr != nil {
-		fmt.Fprintf(a.stderr, "warning: fail_closed not refreshed (the tunnel is unaffected): %v\n", aerr)
-		return
-	}
-	fmt.Fprintln(a.stdout, summary)
-}
-
-// refreshFailClosedTable resolves the policy domains, merges them into the
-// stored table, ages it (only while the tunnel is up) and returns the contents.
-func (a *App) refreshFailClosedTable(policy failclosed.Policy, tunnelUp bool, tunnelDNS netip.AddrPort) ([]string, error) {
-	path := failClosedTablePathCLI()
-	var table failclosed.Table
-	if path != "" {
-		if data, err := os.ReadFile(path); err == nil {
-			if err := json.Unmarshal(data, &table); err != nil {
-				fmt.Fprintf(a.stderr, "warning: ignoring unreadable fail-closed table %s: %v\n", path, err)
-				table = failclosed.Table{}
-			}
-		}
-	}
-	now := failClosedNowCLI()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	// Union of the system resolver and, while the tunnel is up, the tunnel's
-	// DNS: the two can answer differently (geo, split DNS).
-	type hostResult struct {
-		sysAddrs []netip.Addr
-		tunAddrs []netip.Addr
-	}
-	names := policy.ResolveNames()
-	results := make([]hostResult, len(names))
-	var wg sync.WaitGroup
-	for idx, host := range names {
-		wg.Add(1)
-		go func(i int, h string) {
-			defer wg.Done()
-			lctx, lcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-			if addrs, err := failClosedLookupCLI(lctx, h); err == nil {
-				results[i].sysAddrs = addrs
-			}
-			lcancel()
-			if tunnelUp && tunnelDNS.IsValid() {
-				tctx, tcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-				if addrs, err := failClosedTunnelLookupCLI(tctx, tunnelDNS, h); err == nil {
-					results[i].tunAddrs = addrs
-				}
-				tcancel()
-			}
-		}(idx, host)
-	}
-	wg.Wait()
-	for _, r := range results {
-		if len(r.sysAddrs) > 0 {
-			table.Merge(r.sysAddrs, now)
-		}
-		if len(r.tunAddrs) > 0 {
-			table.Merge(r.tunAddrs, now)
-		}
-	}
-	table.Prune(now, tunnelUp)
-	contents, err := policy.Contents(table)
-	if err != nil {
-		return nil, err
-	}
-	if len(contents) == 0 {
-		return nil, errors.New("no addresses resolved and no cidrs configured; nothing to enforce")
-	}
-	if path != "" {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err == nil {
-			if data, err := json.Marshal(table); err == nil {
-				_ = os.WriteFile(path, data, 0o600)
-			}
-		}
-	}
-	return contents, nil
-}
-
-func (a *App) printFailClosedStatus(policy failclosed.Policy, tunnelUp bool) int {
-	fmt.Fprintf(a.stdout, "config_enabled: %t\n", policy.Enabled)
-	fmt.Fprintf(a.stdout, "config_services: %s\n", serviceNames(policy))
-	if len(policy.AllowedTunnels) > 0 {
-		fmt.Fprintf(a.stdout, "allowed_tunnels: %s\n", strings.Join(policy.AllowedTunnels, ","))
-	}
-	fmt.Fprintf(a.stdout, "tunnel_interface: %s (%s)\n", policy.TunnelInterface, upDown(tunnelUp))
-	st, err := failClosedStatusCLI(vpncore.DefaultServiceConfig())
-	if err != nil {
-		fmt.Fprintf(a.stdout, "helper: unavailable (%v)\n", err)
-		return 1
-	}
-	fmt.Fprintf(a.stdout, "helper_enabled: %t\n", st.Enabled)
-	fmt.Fprintf(a.stdout, "helper_addresses: %d\n", st.TableEntries)
-	fmt.Fprintf(a.stdout, "helper_physical_interfaces: %s\n", strings.Join(st.Interfaces, ","))
-	fmt.Fprintf(a.stdout, "pf_token_held: %t\n", st.TokenHeld)
-	if !st.AppliedAt.IsZero() {
-		fmt.Fprintf(a.stdout, "applied_at: %s\n", st.AppliedAt.Format(time.RFC3339))
-	}
-	if st.LastError != "" {
-		fmt.Fprintf(a.stdout, "last_error: %s\n", st.LastError)
-	}
-	if st.LastRecovery != "" {
-		fmt.Fprintf(a.stdout, "last_recovery: %s at %s\n", st.LastRecovery, st.RecoveredAt.Format(time.RFC3339))
-	}
-	if st.LiveChecked {
-		fmt.Fprintf(a.stdout, "pf_enabled: %t\n", st.PFEnabled)
-		fmt.Fprintf(a.stdout, "anchor_loaded: %t\n", st.AnchorLoaded)
-		fmt.Fprintf(a.stdout, "live_table_entries: %d\n", st.LiveTableEntries)
-		fmt.Fprintf(a.stdout, "table_matches: %t\n", st.TableMatches)
-	}
-	if st.LiveError != "" {
-		fmt.Fprintf(a.stdout, "live_error: %s\n", st.LiveError)
-	}
-	if st.Backoff != "" {
-		fmt.Fprintf(a.stdout, "watchdog: %s\n", st.Backoff)
-	}
-	fmt.Fprintf(a.stdout, "enforcing: %t\n", st.Enforcing)
-	fmt.Fprintf(a.stdout, "blocking: %t\n", st.Enforcing && !tunnelUp)
-	fmt.Fprintf(a.stdout, "limit: %s\n", failclosed.Limit)
-	return 0
-}
-
-func serviceNames(p failclosed.Policy) string {
-	names := make([]string, 0, len(p.Services))
-	for _, s := range p.Services {
-		names = append(names, s.Name)
-	}
-	if len(names) == 0 {
-		return "none"
-	}
-	return strings.Join(names, ",")
-}
-
-func upDown(up bool) string {
-	if up {
-		return "up"
-	}
-	return "down"
-}
-
-// printFailClosedSummary prints one fail_closed line for status and diagnose.
-// It reads only; it never applies or clears anything.
-func (a *App) printFailClosedSummary(cfg config.ProjectConfig) {
-	policy, err := cfg.FailClosedPolicy()
-	switch {
-	case err != nil:
-		fmt.Fprintf(a.stdout, "fail_closed: config error: %v\n", err)
-		return
-	case !policy.Enabled:
-		fmt.Fprintln(a.stdout, "fail_closed: disabled")
-		return
-	}
-	st, err := failClosedStatusCLI(vpncore.DefaultServiceConfig())
-	if err != nil {
-		fmt.Fprintf(a.stdout, "fail_closed: services=%s helper=unavailable (%v)\n", serviceNames(policy), err)
-		return
-	}
-	fmt.Fprintf(a.stdout, "fail_closed: services=%s enforcing=%t pf_enabled=%t anchor_loaded=%t (%s)\n",
-		serviceNames(policy), st.Enforcing, st.PFEnabled, st.AnchorLoaded, failclosed.Limit)
-}
-
-// applyFailClosedBeforeStart puts the block in place before the tunnel comes
-// up, so a first start (or a start after the policy changed) is already fail
-// closed. Best effort and only through an installed helper; never affects the
-// start that follows.
-func (a *App) applyFailClosedBeforeStart(cfg config.ProjectConfig) {
-	if !failClosedHelperReadyCLI() {
-		return
-	}
-	policy, err := cfg.FailClosedPolicy()
-	a.refreshFailClosedAfterStart(policy, err, cfg.TunAddresses())
-}
-
-// warnIfFailClosedBlocking prints an unmistakable 1-line notice whenever the
-// PF fail_closed guard remains armed and actively blocking traffic while the
-// tunnel is down (for example after explicit `wave-tun stop` or a failed start).
-// It is strictly read-only and NEVER disarms the guard.
-func (a *App) warnIfFailClosedBlocking(cfg config.ProjectConfig) {
-	if !failClosedHelperReadyCLI() {
-		return
-	}
-	st, err := failClosedStatusCLI(vpncore.DefaultServiceConfig())
-	if err != nil || !st.Enforcing {
-		return
-	}
-	policy, perr := cfg.FailClosedPolicy()
-	tunIface := cfg.TunInterfaceName()
-	services := "configured services"
-	if perr == nil {
-		if strings.TrimSpace(policy.TunnelInterface) != "" {
-			tunIface = strings.TrimSpace(policy.TunnelInterface)
-		}
-		if names := serviceNames(policy); names != "" && names != "none" {
-			services = names
-		}
-	}
-	ifs, ierr := failClosedInterfacesCLI()
-	if ierr != nil {
-		fmt.Fprintf(a.stderr, "fail_closed guard is ACTIVE (could not verify tunnel interface %s: %v); run 'wave-tun failclosed off' if you want direct access\n", tunIface, ierr)
-		return
-	}
-	tunnelUp := false
-	for _, i := range ifs {
-		if i.Name == tunIface && i.Up {
-			tunnelUp = true
+	for _, p := range cands {
+		list, leg := []string(nil), struct{ Entries map[string]json.RawMessage }{}
+		if raw, err := os.ReadFile(p); err == nil && ((json.Unmarshal(raw, &list) == nil && len(list) > 0) || (json.Unmarshal(raw, &leg) == nil && len(leg.Entries) > 0)) {
+			rawList = append(append(rawList, list...), slices.Collect(maps.Keys(leg.Entries))...)
 			break
 		}
 	}
-	if tunnelUp {
-		return
+	lctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	seen, ch := map[string]bool{}, make(chan []netip.Addr, len(hosts))
+	for _, h := range hosts {
+		if h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), ".")); h != "" && !seen[h] {
+			seen[h] = true
+			go func(host string) { ips, _ := failClosedLookupCLI(lctx, "ip", host); ch <- ips }(h)
+		}
 	}
-	fmt.Fprintf(a.stderr, "fail_closed guard remains ACTIVE (blocking %s while tunnel is down); run 'wave-tun failclosed off' if you want direct access\n", services)
+	for range len(seen) {
+		for _, ip := range <-ch {
+			rawList = append(rawList, netip.PrefixFrom(ip.Unmap(), ip.Unmap().BitLen()).String())
+		}
+	}
+	for _, c := range rawList {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(c)); err == nil && !p.Addr().Is4In6() && ((p.Addr().Is4() && p.Bits() >= 8) || (p.Addr().Is6() && p.Bits() >= 32)) && !p.Addr().IsLoopback() && !p.Addr().IsPrivate() && !p.Addr().IsLinkLocalUnicast() && !p.Addr().IsLinkLocalMulticast() && !p.Addr().IsMulticast() && !p.Addr().IsUnspecified() && !(p.Addr().Is4() && (cgnat.Overlaps(p.Masked()) || bench.Overlaps(p.Masked()))) {
+			set[p.Masked().String()] = struct{}{}
+		}
+	}
+	if len(set) == 0 || len(set) > 4096 {
+		return nil, fmt.Errorf("fail_closed requires 1..4096 public entries, got %d", len(set))
+	}
+	out := slices.Sorted(maps.Keys(set))
+	if data, err := json.Marshal(out); cachePath != "" && err == nil && os.MkdirAll(filepath.Dir(cachePath), 0o700) == nil {
+		if f, e := os.CreateTemp(filepath.Dir(cachePath), ".fc-*"); e == nil {
+			if _, werr := f.Write(data); f.Close() != nil || werr != nil || os.Rename(f.Name(), cachePath) != nil {
+				_ = os.Remove(f.Name())
+			}
+		}
+	}
+	return out, nil
 }
-
-func (a *App) runGuard(args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintf(a.stderr, "usage: %s guard on|off|apply|status [--config path]\n", a.programName)
-		return 2
+func (a *App) maybeRefreshFailClosedOnStart(ctx context.Context, cfg config.ProjectConfig) {
+	if en, h, c, perr := parseFailClosedSpec(cfg.FailClosed); perr == nil && en && vpncoreAvailableCLI() {
+		if e, err := resolveFailClosedEntries(ctx, cfg.CacheDir, h, c); err == nil && failClosedApplyCLI(vpncore.DefaultServiceConfig(), nil, e) != nil {
+			fmt.Fprintln(a.stderr, "warning: fail_closed refresh failed")
+		}
 	}
-	sub := args[0]
-	fs := flag.NewFlagSet("guard "+sub, flag.ContinueOnError)
+}
+func (a *App) runFailClosed(args []string) int {
+	fs := flag.NewFlagSet("failclosed", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
 	configPath := fs.String("config", "", "Path to config file")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := fs.Parse(reorderStackFlags(args)); err != nil || fs.NArg() != 1 || !slices.Contains([]string{"on", "apply", "off", "status"}, fs.Arg(0)) {
+		fmt.Fprintf(a.stderr, "usage: %s failclosed [--config path] <on|apply|off|status>\n", a.programName)
 		return 2
 	}
+	sub, svc, msg, err := fs.Arg(0), vpncore.DefaultServiceConfig(), "", error(nil)
 	switch sub {
-	case "on":
-		return a.runGuardToggle(true, *configPath)
+	case "on", "apply":
+		if cfg, cerr := config.Load(*configPath); cerr != nil && (*configPath != "" || !errors.Is(cerr, os.ErrNotExist)) {
+			err = cerr
+		} else if _, h, c, perr := parseFailClosedSpec(cfg.FailClosed); perr != nil {
+			err = perr
+		} else if entries, rerr := resolveFailClosedEntries(context.Background(), cfg.CacheDir, h, c); rerr != nil {
+			err = rerr
+		} else {
+			err, msg = failClosedApplyCLI(svc, nil, entries), fmt.Sprintf("fail_closed: armed (block return, entries=%d)", len(entries))
+		}
 	case "off":
-		return a.runGuardToggle(false, *configPath)
-	case "apply":
-		return a.runFailClosed(append([]string{"apply"}, args[1:]...))
+		err, msg = failClosedClearCLI(svc), "fail_closed: off"
 	case "status":
-		return a.runFailClosed(append([]string{"status"}, args[1:]...))
-	default:
-		fmt.Fprintf(a.stderr, "unknown guard command %q; use on, off, apply or status\n", sub)
-		return 2
+		st, serr := failClosedStatusCLI(svc)
+		err, msg = serr, fmt.Sprintf("fail_closed: %sentries=%d, anchor_loaded=%t)", map[bool]string{true: "armed (block return, ", false: map[bool]string{true: "degraded (saved_enabled=true, ", false: "off ("}[st.Enabled]}[st.AnchorLoaded], st.Entries, st.AnchorLoaded)
 	}
-}
-
-func (a *App) runGuardToggle(enabled bool, configPath string) int {
-	cfg, resolvedPath, err := config.SetFailClosedEnabled(configPath, enabled)
 	if err != nil {
-		fmt.Fprintf(a.stderr, "guard update failed: %v\n", err)
+		fmt.Fprintf(a.stderr, "failclosed %s failed: %v\n", sub, err)
 		return 1
 	}
-	if !enabled {
-		if cerr := failClosedClearCLI(vpncore.DefaultServiceConfig()); cerr != nil &&
-			!strings.Contains(cerr.Error(), "unknown field") &&
-			!strings.Contains(cerr.Error(), "unsupported vpn core action") {
-			fmt.Fprintf(a.stderr, "guard disabled in %s, but clearing active PF anchor failed: %v\nemergency: sudo pfctl -a %s -F all\n", resolvedPath, cerr, failclosed.AnchorName)
-			return 1
-		}
-		fmt.Fprintf(a.stdout, "guard: off (fail_closed.enabled=false saved in %s; PF anchor cleared)\n", resolvedPath)
-		return 0
-	}
-	fmt.Fprintf(a.stdout, "guard: on (fail_closed.enabled=true saved in %s)\n", resolvedPath)
-	policy, perr := cfg.FailClosedPolicy()
-	if perr != nil {
-		fmt.Fprintf(a.stderr, "guard policy warning: %v\n", perr)
-		return 1
-	}
-	if ifs, ierr := failClosedInterfacesCLI(); ierr == nil {
-		tunnelUp := false
-		var physical []string
-		for _, i := range ifs {
-			if i.Name == policy.TunnelInterface && i.Up {
-				tunnelUp = true
-			}
-			if physicalIfaceCLI.MatchString(i.Name) && i.Up {
-				physical = append(physical, i.Name)
-			}
-		}
-		sort.Strings(physical)
-		dnsServer, _ := tunnelDNSServer(cfg.TunAddresses())
-		if summary, aerr := a.applyFailClosedPolicy(policy, tunnelUp, physical, dnsServer); aerr == nil {
-			fmt.Fprintln(a.stdout, summary)
-		} else if !strings.Contains(aerr.Error(), "unknown field") && !strings.Contains(aerr.Error(), "unsupported vpn core action") {
-			fmt.Fprintf(a.stderr, "warning: fail_closed not enforced yet: %v\n", aerr)
-		}
-	}
+	fmt.Fprintln(a.stdout, msg)
 	return 0
 }

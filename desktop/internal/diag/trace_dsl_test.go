@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
@@ -110,7 +109,7 @@ func TestEvaluateSingBoxLogicalAndRegexAndRejectRules(t *testing.T) {
 	}
 }
 
-func TestTraceEvaluatesFailClosedWhenAndDSLRule(t *testing.T) {
+func TestTraceEvaluatesDSLRule(t *testing.T) {
 	t.Parallel()
 
 	cat, err := dsl.ParseAndResolveCatalog(map[string]string{
@@ -123,12 +122,6 @@ func TestTraceEvaluatesFailClosedWhenAndDSLRule(t *testing.T) {
 		Configuration: func(context.Context) Configuration {
 			return Configuration{
 				Present: true,
-				Policy: failclosed.Policy{
-					Enabled: true,
-					Services: []failclosed.Service{
-						{Name: "dsl-guard", When: `ref("secret-ai")`},
-					},
-				},
 				Catalog: cat,
 				EvalDSL: func(host string, ips []netip.Addr, activeTunnels []string) *DSLTraceMatch {
 					return &DSLTraceMatch{
@@ -151,9 +144,6 @@ func TestTraceEvaluatesFailClosedWhenAndDSLRule(t *testing.T) {
 	report, err := Trace(context.Background(), deps, TraceOptions{Host: "api.secret-ai.example", SkipHTTP: true})
 	if err != nil {
 		t.Fatalf("Trace: %v", err)
-	}
-	if !report.Guard.HostProtected || report.Guard.MatchedService != "dsl-guard" {
-		t.Fatalf("expected fail_closed when match in Trace, got %+v", report.Guard)
 	}
 	if report.DSLRule == nil || report.DSLRule.MatchedRuleID != "fin-com" {
 		t.Fatalf("expected DSLRule populated in Trace, got %+v", report.DSLRule)

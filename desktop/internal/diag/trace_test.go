@@ -76,17 +76,11 @@ func TestTraceFullPipelineTrustedTLS(t *testing.T) {
 	d.HTTPClient = trustedClient(t, server)
 	// The httptest certificate includes example.com. Use that DNS name while the
 	// transport connects exclusively to the local TLS server; verification stays on.
-	conf := d.Configuration
-	d.Configuration = func(ctx context.Context) Configuration {
-		c := conf(ctx)
-		c.Policy.Services[0].Domains = []string{"example.com"}
-		return c
-	}
 	r, err := Trace(context.Background(), d, TraceOptions{Host: "https://example.com/whoami", Timeout: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Verdict != "ok" || r.Host != "example.com" || r.Timestamp == "" || !r.VPNCore.Reachable || len(r.Interfaces) != 1 || !r.Guard.Enforcing || !r.Guard.HostProtected || r.Guard.MatchedService != "service" {
+	if r.Verdict != "ok" || r.Host != "example.com" || r.Timestamp == "" || !r.VPNCore.Reachable || len(r.Interfaces) != 1 {
 		t.Fatalf("health: %+v", r)
 	}
 	if r.ScutilDNS == nil || r.ScutilDNS.ResolverID != 1 || r.ScutilError != "" {
@@ -115,7 +109,7 @@ func TestTraceFullPipelineTrustedTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	var decoded TraceReport
-	if err = json.Unmarshal(data, &decoded); err != nil || decoded.HTTPProbe.RemoteAddr != h.RemoteAddr || !decoded.Guard.HostProtected {
+	if err = json.Unmarshal(data, &decoded); err != nil || decoded.HTTPProbe.RemoteAddr != h.RemoteAddr {
 		t.Fatalf("round trip: %v", err)
 	}
 	text := FormatTraceText(r)
@@ -205,8 +199,8 @@ func TestTraceConfigSelectionAndProtection(t *testing.T) {
 				opts.ConfigPath = tc.path
 			}
 			r, err := Trace(context.Background(), d, opts)
-			if err != nil || r.Guard.HostProtected != tc.protected {
-				t.Fatalf("protection: %+v %v", r.Guard, err)
+			if err != nil || r.SingBoxRule == nil {
+				t.Fatalf("trace config selection: %+v %v", r, err)
 			}
 		})
 	}

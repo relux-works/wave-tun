@@ -18,10 +18,13 @@ import (
 )
 
 var (
-	handshakePollInterval  = 3 * time.Second
-	handshakeTimeoutWindow = 15 * time.Second
-	handshakeStaleAfter    = 180 * time.Second
-	handshakeNow           = time.Now
+	handshakePollInterval       = 3 * time.Second
+	handshakeTimeoutWindow      = 15 * time.Second
+	handshakeStaleAfter         = 180 * time.Second
+	handshakeRecoverGrace       = 20 * time.Second
+	handshakeMaxRecoverAttempts = 2
+	handshakeNow                = time.Now
+	errHandshakeUnrecovered     = errors.New("awg-proxy handshake unrecovered after UDP rebind")
 )
 
 // RunProxy creates only an in-process netstack; it never creates an OS TUN.
@@ -104,18 +107,36 @@ func RunProxy(ctx context.Context, cfg RuntimeConfig, logOut io.Writer) error {
 	defer ln.Close()
 	logLine(fmt.Sprintf("awg-proxy listening on %s endpoint=%s mtu=%d", ln.Addr(), cfg.Endpoint, mtu))
 
-	monCtx, monCancel := context.WithCancel(ctx)
+	proxyCtx, proxyCancel := context.WithCancel(ctx)
+	defer proxyCancel()
+	var staleMu sync.Mutex
+	var staleErr error
 	var monWG sync.WaitGroup
 	monWG.Add(1)
+	pubHex, _ := keyHex("public_key", cfg.PublicKey)
+	recoverFn := func() error {
+		nudgeErr := dev.IpcSet("listen_port=0\npublic_key=" + pubHex + "\npersistent_keepalive_interval=0\n")
+		return errors.Join(nudgeErr, dev.IpcSet(uapi))
+	}
 	go func() {
 		defer monWG.Done()
-		monitorHandshakes(monCtx, dev.IpcGet, hasEnabledKeepalive(cfg.PersistentKeepalive), logLine)
+		monitorHandshakes(proxyCtx, dev.IpcGet, hasEnabledKeepalive(cfg.PersistentKeepalive), logLine, recoverFn, func() {
+			staleMu.Lock()
+			staleErr = errHandshakeUnrecovered
+			staleMu.Unlock()
+			proxyCancel()
+			_ = ln.Close()
+		})
 	}()
-	defer func() {
-		monCancel()
-		monWG.Wait()
-	}()
-	return ServeSOCKS5(ctx, ln, netstackAdapter{tnet}, logOut)
+	serveErr := ServeSOCKS5(proxyCtx, ln, netstackAdapter{tnet}, logOut)
+	proxyCancel()
+	monWG.Wait()
+	staleMu.Lock()
+	defer staleMu.Unlock()
+	if staleErr != nil {
+		return staleErr
+	}
+	return serveErr
 }
 
 func hasEnabledKeepalive(raw string) bool {
@@ -151,9 +172,9 @@ func parseHandshakeStats(ipc string) (lastHandshake int64, txBytes int64) {
 }
 
 // monitorHandshakes polls WireGuard UAPI strictly for last_handshake_time_sec
-// and tx_bytes and emits fixed sanitized lines (never logging keys, endpoints,
-// or raw UAPI).
-func monitorHandshakes(ctx context.Context, ipcGet func() (string, error), hasKeepalive bool, logLine func(string)) {
+// and tx_bytes, actively recovering stale handshakes via UDP rebind + UAPI nudge,
+// and triggers bounded clean exit if unrecovered.
+func monitorHandshakes(ctx context.Context, ipcGet func() (string, error), hasKeepalive bool, logLine func(string), recoverFn func() error, onUnrecovered func()) {
 	if ipcGet == nil || logLine == nil {
 		return
 	}
@@ -162,8 +183,9 @@ func monitorHandshakes(ctx context.Context, ipcGet func() (string, error), hasKe
 		interval = 3 * time.Second
 	}
 	startedAt := handshakeNow()
-	hadHandshake := false
-	degraded := false
+	hadHandshake, degraded := false, false
+	var lastRecoverAt time.Time
+	recoverAttempts := 0
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -184,12 +206,27 @@ func monitorHandshakes(ctx context.Context, ipcGet func() (string, error), hasKe
 						logLine("awg-proxy handshake stale")
 						degraded = true
 					}
+					if recoverFn != nil && (lastRecoverAt.IsZero() || now.Sub(lastRecoverAt) >= handshakeRecoverGrace) {
+						if recoverAttempts >= handshakeMaxRecoverAttempts {
+							logLine("awg-proxy handshake unrecovered; exiting")
+							if onUnrecovered != nil {
+								onUnrecovered()
+							}
+							return
+						}
+						recoverAttempts++
+						lastRecoverAt = now
+						if rerr := recoverFn(); rerr != nil {
+							logLine("awg-proxy handshake rebind failed")
+						} else {
+							logLine("awg-proxy handshake rebind attempted")
+						}
+					}
 					continue
 				}
 				if !hadHandshake || degraded {
 					logLine("awg-proxy handshake ok")
-					hadHandshake = true
-					degraded = false
+					hadHandshake, degraded, recoverAttempts, lastRecoverAt = true, false, 0, time.Time{}
 				}
 				continue
 			}

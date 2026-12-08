@@ -38,6 +38,7 @@ type ProcStopRequest struct {
 	Handle string `json:"handle,omitempty"`
 	Slot   string `json:"slot,omitempty"`
 	Signal string `json:"signal,omitempty"`
+	All    bool   `json:"all,omitempty"`
 }
 
 type ProcStopResult struct {
@@ -67,8 +68,15 @@ type NetDNSRequest struct {
 }
 
 type PFAnchorRequest struct {
-	Op         string             `json:"op"`
-	FailClosed *FailClosedRequest `json:"fail_closed,omitempty"`
+	Op         string   `json:"op"`
+	Interfaces []string `json:"interfaces,omitempty"`
+	Entries    []string `json:"entries,omitempty"`
+}
+
+type FailClosedStatus struct {
+	Enabled      bool `json:"enabled"`
+	Entries      int  `json:"entries"`
+	AnchorLoaded bool `json:"anchor_loaded"`
 }
 
 var slotPatternVPNCore = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,64}$`)
@@ -302,8 +310,8 @@ func (d *serviceDaemon) handleProcStop(req ProcStopRequest) (ProcStopResult, err
 	if err := validateProcessFilter(req.Slot, req.Handle); err != nil {
 		return ProcStopResult{}, err
 	}
-	if (req.Slot == "") == (req.Handle == "") {
-		return ProcStopResult{}, errors.New("exactly one of handle or slot is required")
+	if err := validateProcStopSelector(req); err != nil {
+		return ProcStopResult{}, err
 	}
 	if req.Signal == "" {
 		req.Signal = "-TERM"
@@ -311,6 +319,10 @@ func (d *serviceDaemon) handleProcStop(req ProcStopRequest) (ProcStopResult, err
 	sig, err := parseSignal(req.Signal)
 	if err != nil {
 		return ProcStopResult{}, err
+	}
+	if req.All {
+		err := d.children.signalAllTunnels(sig)
+		return ProcStopResult{Stopped: err == nil}, err
 	}
 	if req.Slot != "" {
 		handle, _, ok := d.children.bySlot(req.Slot)
@@ -323,11 +335,31 @@ func (d *serviceDaemon) handleProcStop(req ProcStopRequest) (ProcStopResult, err
 	return ProcStopResult{Path: path, Stopped: err == nil}, err
 }
 
+func validateProcStopSelector(r ProcStopRequest) error {
+	n := 0
+	if r.Handle != "" {
+		n++
+	}
+	if r.Slot != "" {
+		n++
+	}
+	if r.All {
+		n++
+	}
+	if n != 1 {
+		return errors.New("exactly one of handle, slot, or all is required")
+	}
+	return nil
+}
+
 func (r *childRegistry) status(req ProcStatusRequest) []ManagedProcessInfo {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	result := make([]ManagedProcessInfo, 0, len(r.children))
 	for handle, child := range r.children {
+		if child.adopted && !r.verifyAdoptedLocked(handle, child) {
+			continue
+		}
 		if req.Slot != "" && child.slot != req.Slot || req.Handle != "" && handle != req.Handle {
 			continue
 		}
@@ -397,8 +429,8 @@ func ApplyNetRoute(cfg ServiceConfig, req NetRouteRequest) error {
 	return err
 }
 
-func ApplyPFAnchor(cfg ServiceConfig, interfaces, table []string) error {
-	_, err := callActive(cfg, Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "apply", FailClosed: &FailClosedRequest{Interfaces: append([]string(nil), interfaces...), Table: append([]string(nil), table...)}}})
+func ApplyPFAnchor(cfg ServiceConfig, interfaces, entries []string) error {
+	_, err := callActive(cfg, Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "apply", Interfaces: interfaces, Entries: entries}})
 	return err
 }
 
@@ -408,14 +440,11 @@ func ClearPFAnchor(cfg ServiceConfig) error {
 }
 
 func QueryPFAnchorStatus(cfg ServiceConfig) (FailClosedStatus, error) {
-	response, err := callActive(cfg, Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "status"}})
-	if err != nil {
-		return FailClosedStatus{}, err
+	resp, err := callActive(cfg, Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "status"}})
+	if resp.FailClosed != nil {
+		return *resp.FailClosed, err
 	}
-	if response.FailClosed == nil {
-		return FailClosedStatus{}, errors.New("vpn core did not return fail-closed status")
-	}
-	return *response.FailClosed, nil
+	return FailClosedStatus{}, err
 }
 
 func QueryBinPins(cfg ServiceConfig, verify bool) ([]PinnedBinaryStatus, error) {
@@ -437,7 +466,7 @@ func primitiveAction(action string) bool {
 
 func requestMutates(req Request) bool {
 	switch req.Action {
-	case "ping", "failclosed.status", "proc.status", "bin.pin":
+	case "ping", "proc.status", "bin.pin":
 		return false
 	case "pf.anchor":
 		return req.PFAnchor == nil || req.PFAnchor.Op != "status"
@@ -480,8 +509,8 @@ func validatePrimitiveShape(req Request) error {
 			return errors.New("proc.stop requires proc_stop")
 		}
 		r := req.ProcStop
-		if (r.Handle == "") == (r.Slot == "") {
-			return errors.New("exactly one of handle or slot is required")
+		if err := validateProcStopSelector(*r); err != nil {
+			return err
 		}
 		if err := validateProcessFilter(r.Slot, r.Handle); err != nil {
 			return err
@@ -509,13 +538,13 @@ func validatePrimitiveShape(req Request) error {
 		if req.PFAnchor == nil {
 			return errors.New("pf.anchor requires pf_anchor")
 		}
-		r := req.PFAnchor
-		switch r.Op {
+		switch req.PFAnchor.Op {
 		case "apply":
-			return validateRequestShape(Request{Action: "failclosed.apply", FailClosed: r.FailClosed})
+			_, err := normalizeFailClosedEntries(req.PFAnchor.Entries)
+			return err
 		case "clear", "status":
-			if r.FailClosed != nil {
-				return errors.New("pf.anchor clear/status forbids fail_closed")
+			if len(req.PFAnchor.Interfaces) != 0 || len(req.PFAnchor.Entries) != 0 {
+				return errors.New("pf.anchor clear/status forbids interfaces/entries")
 			}
 		default:
 			return errors.New("unsupported pf.anchor operation")
@@ -547,12 +576,6 @@ func primitiveRequest(req Request) Request {
 		return Request{Action: "net.dns", NetDNS: &NetDNSRequest{Op: "networksetup", Service: req.Service, Servers: req.Servers}}
 	case "resolver.cleanup":
 		return Request{Action: "net.dns", NetDNS: &NetDNSRequest{Op: "resolver_cleanup"}}
-	case "failclosed.apply":
-		return Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "apply", FailClosed: req.FailClosed}}
-	case "failclosed.clear":
-		return Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "clear"}}
-	case "failclosed.status":
-		return Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "status"}}
 	}
 	return req
 }

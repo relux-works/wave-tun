@@ -50,22 +50,10 @@ func newDiagnosticsDeps(path string, timeout time.Duration) diag.Deps {
 		}
 		c.HelperRequired = cfg.LaunchOrDefault().Mode == config.LaunchModeHelper || cfg.LaunchOrDefault().Mode == config.LaunchModeAuto
 		c.Stack = append([]string(nil), cfg.Stack...)
-		policy, err := cfg.FailClosedPolicy()
-		c.Policy = policy
-		if err != nil {
-			c.Error = "invalid fail_closed policy"
-		}
 		if resolvedCatalog, cerr := cfg.ResolvedCatalog(); cerr == nil {
 			c.Catalog = resolvedCatalog
 		}
-		hasGuardWhen := false
-		for _, svc := range policy.Services {
-			if strings.TrimSpace(svc.When) != "" {
-				hasGuardWhen = true
-				break
-			}
-		}
-		if len(cfg.RoutingRules()) > 0 || len(cfg.Catalog) > 0 || hasGuardWhen {
+		if len(cfg.RoutingRules()) > 0 || len(cfg.Catalog) > 0 {
 			cfgCopy := cfg
 			c.EvalDSL = func(host string, ips []netip.Addr, activeTunnels []string) *diag.DSLTraceMatch {
 				ev, evErr := cfgCopy.EvalHost(host, ips, activeTunnels)
@@ -164,14 +152,6 @@ func newDiagnosticsDeps(path string, timeout time.Duration) diag.Deps {
 			out = append(out, item)
 		}
 		return out, nil
-	}
-	d.Guard = func(context.Context) diag.GuardHealth {
-		s, err := vpncore.FailClosedState(vpncore.DefaultServiceConfig())
-		g := diag.GuardHealth{HelperEnabled: s.Enabled, PFEnabled: s.PFEnabled, AnchorLoaded: s.AnchorLoaded, Enforcing: s.Enforcing, TableEntries: s.TableEntries, LiveTableEntries: s.LiveTableEntries, TableMatches: s.TableMatches, PhysicalInterfaces: s.Interfaces, LastError: s.LastError, LastRecovery: s.LastRecovery, Error: s.LiveError}
-		if err != nil {
-			g.Error = err.Error()
-		}
-		return g
 	}
 	d.Sessions = func(context.Context) ([]diag.SessionHealth, error) {
 		load()

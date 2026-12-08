@@ -25,8 +25,11 @@ func stopHelperSession(current CurrentSession, force bool, timeout time.Duration
 	if err := vpnCoreSignalSession(current.Handle, "-TERM"); err != nil {
 		return fmt.Errorf("vpn core signal: %w", err)
 	}
-
-	deadline := time.Now().Add(timeout)
+	grace := timeout
+	if grace <= 0 || grace > 3*time.Second {
+		grace = 3 * time.Second
+	}
+	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		alive, _, err := SessionAlive(current)
 		if err != nil {
@@ -36,9 +39,6 @@ func stopHelperSession(current CurrentSession, force bool, timeout time.Duration
 			return nil
 		}
 		time.Sleep(150 * time.Millisecond)
-	}
-	if !force {
-		return fmt.Errorf("timeout waiting for sing-box pid %d to stop", current.PID)
 	}
 	if err := vpnCoreSignalSession(current.Handle, "-KILL"); err != nil {
 		return fmt.Errorf("vpn core signal: %w", err)

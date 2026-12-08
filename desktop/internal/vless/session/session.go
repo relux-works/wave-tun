@@ -617,8 +617,19 @@ func withCurrentRecordLock(cacheDir string, fn func() error) error {
 		return err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("lock the current-session record: %w", err)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			return fmt.Errorf("lock the current-session record: %w", err)
+		}
+		if time.Now().After(deadline) {
+			return errors.New("timed out waiting 5s for current.lock")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	return fn()
@@ -955,7 +966,11 @@ func stopSidecar(sidecar SidecarSession, force bool, timeout time.Duration) erro
 		return err
 	}
 
-	deadline := time.Now().Add(timeout)
+	grace := timeout
+	if grace <= 0 || grace > 3*time.Second {
+		grace = 3 * time.Second
+	}
+	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		alive, err := sidecarAlive(sidecar)
 		if err != nil {
@@ -966,9 +981,6 @@ func stopSidecar(sidecar SidecarSession, force bool, timeout time.Duration) erro
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if !force {
-		return fmt.Errorf("timeout waiting for %s sidecar pid %d to stop", sidecar.Name, sidecar.PID)
-	}
 	alive, err = sidecarAlive(sidecar)
 	if err != nil {
 		return err
@@ -976,10 +988,7 @@ func stopSidecar(sidecar SidecarSession, force bool, timeout time.Duration) erro
 	if !alive {
 		return nil
 	}
-	if err := sidecarSignalGroupSession(sidecar.PID, syscall.SIGKILL); err != nil {
-		return err
-	}
-	return nil
+	return sidecarSignalGroupSession(sidecar.PID, syscall.SIGKILL)
 }
 
 func safeSidecarName(value string) string {
@@ -1005,15 +1014,18 @@ func stopProcessSession(cacheDir string, current CurrentSession, force bool, tim
 	if err := signalProcessGroupSession(current.PID, syscall.SIGTERM); err != nil {
 		return CurrentSession{}, "", err
 	}
-
-	deadline := time.Now().Add(timeout)
+	grace := timeout
+	if grace <= 0 || grace > 3*time.Second {
+		grace = 3 * time.Second
+	}
+	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		alive, _, err := SessionAlive(current)
 		if err != nil {
 			return CurrentSession{}, "", err
 		}
 		if !alive {
-			if err := stopSidecars(current.Sidecars, force, timeout); err != nil {
+			if err := stopSidecars(current.Sidecars, true, grace); err != nil {
 				return CurrentSession{}, "", err
 			}
 			if err := restoreSystemDNSHandoff(current); err != nil {
@@ -1024,17 +1036,12 @@ func stopProcessSession(cacheDir string, current CurrentSession, force bool, tim
 			}
 			return current, "stopped", nil
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
 	}
-
-	if !force {
-		return current, "timeout", fmt.Errorf("timeout waiting for sing-box pid %d to stop", current.PID)
-	}
-
 	if err := signalProcessGroupSession(current.PID, syscall.SIGKILL); err != nil {
 		return CurrentSession{}, "", err
 	}
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 15; i++ {
 		alive, _, err := SessionAlive(current)
 		if err != nil {
 			return CurrentSession{}, "", err

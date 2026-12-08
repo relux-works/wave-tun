@@ -3,6 +3,7 @@ package vpncore
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +14,7 @@ import (
 )
 
 // Serving fixtures and legacy RPC tests also pass through boot recovery.
-// Keep every test daemon's journals, resolver directory and probes off-host.
+// Keep every test daemon's state files, resolver directory and probes off-host.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "vpncore-recovery-")
 	if err != nil {
@@ -24,10 +25,12 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	dnsHandoffStatePathVPNCore = filepath.Join(root, "dns.json")
+	legacyFailClosedStatePathVPNCore = filepath.Join(root, "failclosed.json")
 	pacBackupPathVPNCore = filepath.Join(root, "pac.tsv")
 	resolverDirVPNCore = filepath.Join(root, "resolver")
-	networkDNSServersVPNCore = func(string) ([]byte, error) { return nil, nil }
+	childStatePathVPNCore = filepath.Join(root, "children.json")
 	liveProcessCheckVPNCore = func(string) bool { return false }
+	inspectHostNetVPNCore = func() hostNetSnapshot { return hostNetSnapshot{valid: true} }
 	status := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(status)
@@ -36,38 +39,40 @@ func TestMain(m *testing.M) {
 type recoveryFixture struct {
 	d       *serviceDaemon
 	calls   [][]string
-	fail    func([]string) bool
+	stdin   []string
+	out     func(name string, args []string) string
+	fail    func(name string, args []string) bool
 	flushes int
 }
 
 func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	t.Helper()
-	dns, pac, resolver := dnsHandoffStatePathVPNCore, pacBackupPathVPNCore, resolverDirVPNCore
-	query, order, list := networkDNSServersVPNCore, networkServiceOrderVPNCore, networkAllServicesVPNCore
-	probe, flush, cmd := liveProcessCheckVPNCore, flushDNSCacheVPNCore, execCommandContextVPNCore
+	dns, fc, pac, resolver := dnsHandoffStatePathVPNCore, legacyFailClosedStatePathVPNCore, pacBackupPathVPNCore, resolverDirVPNCore
+	inspect, probe, flush, cmd := inspectHostNetVPNCore, liveProcessCheckVPNCore, flushDNSCacheVPNCore, execCommandContextVPNCore
 	t.Cleanup(func() {
-		dnsHandoffStatePathVPNCore, pacBackupPathVPNCore, resolverDirVPNCore = dns, pac, resolver
-		networkDNSServersVPNCore, networkServiceOrderVPNCore, networkAllServicesVPNCore = query, order, list
-		liveProcessCheckVPNCore, flushDNSCacheVPNCore, execCommandContextVPNCore = probe, flush, cmd
+		dnsHandoffStatePathVPNCore, legacyFailClosedStatePathVPNCore, pacBackupPathVPNCore, resolverDirVPNCore = dns, fc, pac, resolver
+		inspectHostNetVPNCore, liveProcessCheckVPNCore, flushDNSCacheVPNCore, execCommandContextVPNCore = inspect, probe, flush, cmd
 	})
 	root := resolvedTempDir(t)
 	dnsHandoffStatePathVPNCore = filepath.Join(root, "state", "dns.json")
+	legacyFailClosedStatePathVPNCore = filepath.Join(root, "state", "failclosed.json")
 	pacBackupPathVPNCore = filepath.Join(root, "pac.tsv")
 	resolverDirVPNCore = filepath.Join(root, "resolver")
 	f := &recoveryFixture{d: newMaintenanceTestDaemon(t)}
-	networkServiceOrderVPNCore = func() ([]byte, error) { return []byte("(1) Wi-Fi\n(2) Ethernet\n"), nil }
-	networkAllServicesVPNCore = func() ([]byte, error) {
-		return []byte("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Ethernet\n"), nil
-	}
+	liveProcessCheckVPNCore = func(string) bool { return false }
+	inspectHostNetVPNCore = func() hostNetSnapshot { return hostNetSnapshot{valid: true} }
 	flushDNSCacheVPNCore = func() { f.flushes++ }
 	execCommandContextVPNCore = func(ctx context.Context, name string, args ...string) *exec.Cmd {
-		if name != "/usr/sbin/networksetup" {
-			t.Errorf("unexpected command %q", name)
-			return exec.CommandContext(ctx, "/usr/bin/false")
+		f.calls = append(f.calls, append([]string{name}, args...))
+		if f.fail != nil && f.fail(name, args) {
+			msg := ""
+			if f.out != nil {
+				msg = f.out(name, args)
+			}
+			return exec.CommandContext(ctx, "/bin/sh", "-c", `printf '%s' "$1"; exit 1`, "_", msg)
 		}
-		f.calls = append(f.calls, slices.Clone(args))
-		if f.fail != nil && f.fail(args) {
-			return exec.CommandContext(ctx, "/usr/bin/false")
+		if f.out != nil {
+			return exec.CommandContext(ctx, "/bin/sh", "-c", `printf '%s' "$1"`, "_", f.out(name, args))
 		}
 		return exec.CommandContext(ctx, "/usr/bin/true")
 	}
@@ -84,430 +89,248 @@ func writeRecoveryFixture(t *testing.T, path, data string) {
 	}
 }
 
-func assertRecoveryFileAbsent(t *testing.T, path string) {
-	t.Helper()
-	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected %s to be absent, got %v", path, err)
-	}
-}
-
-func TestDNSHandoffPreservesOriginalUntilRestoreSucceeds(t *testing.T) {
+func TestRestoreIdleHostStateDirtyOnlyDNSAndPACAndResolversPreservesFailClosed(t *testing.T) {
 	f := newRecoveryFixture(t)
-	const original, handoff = "198.51.100.10", "203.0.113.10"
-	queries := 0
-	networkDNSServersVPNCore = func(string) ([]byte, error) {
-		queries++
-		return []byte(original + "\n"), nil
-	}
-	apply := func(servers ...string) error {
-		return f.d.handleNetworkSetup(Request{Service: "Wi-Fi", Servers: servers})
-	}
-	fail := false
-	f.fail = func(args []string) bool {
-		st, err := loadDNSHandoff()
-		record := st.Services["Wi-Fi"]
-		if err != nil || !slices.Equal(record.RestoreServers, []string{original}) || record.UpdatedAt.IsZero() {
-			t.Errorf("journal at command time = %+v, error = %v", st, err)
-		}
-		if args[2] != original && !slices.Equal(record.AppliedServers, args[2:]) {
-			t.Errorf("journal lists %v before applying %v", record.AppliedServers, args[2:])
-		}
-		return fail
-	}
-	writeRecoveryFixture(t, dnsHandoffStatePathVPNCore+".tmp", "stale")
-	if err := apply(handoff); err != nil {
-		t.Fatal(err)
-	}
-	if info, err := os.Stat(dnsHandoffStatePathVPNCore); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatal("handoff file must be mode 0600")
-	}
-	if err := apply(handoff, original); err != nil {
-		t.Fatal(err)
-	}
-	fail = true
-	if err := apply(handoff); err == nil {
-		t.Fatal("bounce failure was hidden")
-	}
-	if err := apply(original); err == nil {
-		t.Fatal("restore failure was hidden")
-	}
-	fail = false
-	if err := apply(original); err != nil {
-		t.Fatal(err)
-	}
-	if queries != 1 {
-		t.Fatalf("original settings queried %d times", queries)
-	}
-	assertRecoveryFileAbsent(t, dnsHandoffStatePathVPNCore)
-	assertRecoveryFileAbsent(t, dnsHandoffStatePathVPNCore+".tmp")
-}
+	writeRecoveryFixture(t, legacyFailClosedStatePathVPNCore, `{"enabled":true,"interfaces":["en0"],"entries":["104.18.32.47/32"],"token":"1234567890"}`)
+	writeRecoveryFixture(t, dnsHandoffStatePathVPNCore, `{"services":{"Wi-Fi":{"restore_servers":["8.8.4.4"]}}}`)
+	writeRecoveryFixture(t, filepath.Join(resolverDirVPNCore, "corp.example"), "# Added by openconnect-tun DNS shim\nnameserver 10.0.0.1\n")
+	writeRecoveryFixture(t, filepath.Join(resolverDirVPNCore, "manual.example"), "# User file\nnameserver 1.1.1.1\n")
+	writeRecoveryFixture(t, pacBackupPathVPNCore, "Wi-Fi\tNo\t(null)\nEthernet\tYes\thttps://pac.example/proxy.pac\nThunderbolt\tNo\t(null)\n")
 
-func TestDNSHandoffRollbackAndBootRetry(t *testing.T) {
-	f := newRecoveryFixture(t)
-	networkDNSServersVPNCore = func(service string) ([]byte, error) {
-		return []byte("THERE AREN'T ANY DNS SERVERS SET ON " + service + ".\n"), nil
+	inspectHostNetVPNCore = func() hostNetSnapshot {
+		return hostNetSnapshot{
+			valid: true,
+			dirtyDNS: map[string][]string{
+				"Wi-Fi":    {"8.8.4.4"},
+				"Ethernet": {"192.168.1.1"}, // custom non-WaveTun DNS must be untouched
+				"USB LAN":  {"172.19.0.2"},  // WaveTun DNS must be restored to Empty
+			},
+			dirtyPAC: map[string]string{
+				"Wi-Fi":  "http://127.0.0.1:45123/proxy.pac",
+				"Bridge": "http://127.0.0.1:45124/proxy.pac",
+				"Manual": "https://pac.manual.example/proxy.pac", // unrelated external PAC must NOT be touched
+			},
+			staleScutilIDs: []string{"11111111-2222-3333-4444-555555555555"},
+		}
 	}
-	apply := func(service string) error {
-		return f.d.handleNetworkSetup(Request{Service: service, Servers: []string{"203.0.113.10"}})
-	}
-	f.fail = func(args []string) bool { return args[1] == "Ethernet" }
-	if err := apply("Ethernet"); err == nil {
-		t.Fatal("first apply should have failed")
-	}
-	assertRecoveryFileAbsent(t, dnsHandoffStatePathVPNCore)
-	if err := apply("Wi-Fi"); err != nil {
-		t.Fatal(err)
-	}
-	if err := apply("Ethernet"); err == nil {
-		t.Fatal("expected failure on second service")
-	}
-	st, err := loadDNSHandoff()
-	if err != nil || len(st.Services) != 1 || !slices.Equal(st.Services["Wi-Fi"].RestoreServers, []string{"Empty"}) {
-		t.Fatalf("rollback lost existing service: %+v, %v", st, err)
-	}
-	f.fail = nil
-	if err := apply("Ethernet"); err != nil {
-		t.Fatal(err)
-	}
-	st, err = loadDNSHandoff()
-	if err != nil {
-		t.Fatal(err)
-	}
-	st.Services["Gone"] = st.Services["Wi-Fi"]
-	if err := st.save(); err != nil {
-		t.Fatal(err)
-	}
-	f.calls = nil
-	f.fail = func(args []string) bool { return args[1] == "Ethernet" }
-	startMaintenanceFixture(t, f.d)
-	st, err = loadDNSHandoff()
-	if err != nil || len(st.Services) != 1 || st.Services["Ethernet"].UpdatedAt.IsZero() || f.flushes != 1 || len(f.calls) != 2 {
-		t.Fatalf("partial restore = %+v, %v, flushes=%d, calls=%v", st, err, f.flushes, f.calls)
-	}
-	f.calls = nil
-	f.fail = nil
-	f.d.reconcileOrphanedHostStateAtStart()
-	if !reflect.DeepEqual(f.calls, [][]string{{"-setdnsservers", "Ethernet", "Empty"}}) || f.flushes != 2 {
-		t.Fatalf("retry = %v, flushes=%d", f.calls, f.flushes)
-	}
-	assertRecoveryFileAbsent(t, dnsHandoffStatePathVPNCore)
-}
 
-func TestRecoveryGuards(t *testing.T) {
-	for _, tc := range []struct {
-		kind     string
-		managed  bool
-		dns, pac bool
-	}{
-		{"sing-box", true, false, true}, {"sing-box", false, false, true},
-		{"openconnect", true, false, false}, {"openconnect", false, true, false},
+	if err := f.d.restoreIdleHostState(); err != nil {
+		t.Fatalf("restoreIdleHostState() = %v", err)
+	}
+	// Armed failclosed.json MUST be preserved across idle restore!
+	if _, err := os.Stat(legacyFailClosedStatePathVPNCore); err != nil {
+		t.Fatalf("armed failclosed.json was erroneously deleted by restoreIdleHostState: %v", err)
+	}
+	// Legacy dns-handoff, pac backup, and marked resolver must be removed.
+	for _, p := range []string{dnsHandoffStatePathVPNCore, pacBackupPathVPNCore, filepath.Join(resolverDirVPNCore, "corp.example")} {
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s removed, got %v", p, err)
+		}
+	}
+	// Unrelated resolver file must survive.
+	if _, err := os.Stat(filepath.Join(resolverDirVPNCore, "manual.example")); err != nil {
+		t.Fatalf("unrelated resolver deleted: %v", err)
+	}
+	if f.flushes != 1 {
+		t.Fatalf("expected 1 DNS cache flush, got %d", f.flushes)
+	}
+	// Verify dirty-only operations: Thunderbolt PAC was clean so NEVER touched; Ethernet DNS was custom so NEVER touched; NEVER writes 8.8.4.4.
+	hasCall := func(want ...string) bool {
+		return slices.ContainsFunc(f.calls, func(c []string) bool { return reflect.DeepEqual(c, want) })
+	}
+	for _, want := range [][]string{
+		{"/usr/sbin/networksetup", "-setdnsservers", "Wi-Fi", "Empty"},
+		{"/usr/sbin/networksetup", "-setdnsservers", "USB LAN", "Empty"},
+		{"/usr/sbin/networksetup", "-setautoproxystate", "Wi-Fi", "off"},
+		{"/usr/sbin/networksetup", "-setautoproxystate", "Bridge", "off"},
+		{"/usr/sbin/networksetup", "-setautoproxyurl", "Ethernet", "https://pac.example/proxy.pac"},
+		{"/usr/sbin/networksetup", "-setautoproxystate", "Ethernet", "on"},
+		{"/usr/sbin/scutil"},
 	} {
-		name := tc.kind + "/external"
-		if tc.managed {
-			name = tc.kind + "/managed"
-		}
-		t.Run(name, func(t *testing.T) {
-			f := newRecoveryFixture(t)
-			if tc.managed {
-				if _, err := f.d.children.add(1, false, "", tc.kind); err != nil {
-					t.Fatal(err)
-				}
-			}
-			liveProcessCheckVPNCore = func(name string) bool { return !tc.managed && name == tc.kind }
-			if err := (dnsHandoffState{Services: map[string]dnsHandoffRecord{"Wi-Fi": {RestoreServers: []string{"Empty"}}}}).save(); err != nil {
-				t.Fatal(err)
-			}
-			writeRecoveryFixture(t, pacBackupPathVPNCore, "Wi-Fi\tNo\t(null)\n")
-			marker := filepath.Join(resolverDirVPNCore, "corp.example.invalid")
-			writeRecoveryFixture(t, marker, "# Added by openconnect-tun DNS shim\n")
-			f.d.reconcileOrphanedHostStateAtStart()
-			for path, removed := range map[string]bool{dnsHandoffStatePathVPNCore: tc.dns, pacBackupPathVPNCore: tc.pac, marker: tc.pac} {
-				if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) != removed {
-					t.Fatalf("removed=%v for %s: %v", removed, path, err)
-				}
-			}
-		})
-	}
-}
-
-func TestPACResolverRPCPartialAndRetry(t *testing.T) {
-	const url = "https://corp-pac.example.invalid/proxy.pac"
-	const retry = "Ethernet\tYes\t" + url + "\n"
-	for _, req := range []Request{{Action: "resolver.cleanup"}, {Action: "net.dns", NetDNS: &NetDNSRequest{Op: "resolver_cleanup"}}} {
-		t.Run(req.Action, func(t *testing.T) {
-			f := newRecoveryFixture(t)
-			writeRecoveryFixture(t, pacBackupPathVPNCore, "Wi-Fi\tNo\t(null)\nGone\tYes\t"+url+"\n"+retry+
-				"Wi-Fi\tMaybe\t(null)\nWi-Fi\tYes\tfile:///proxy.pac\nWi-Fi\tYes\t"+url+"\r\nWi-\x7fFi\tNo\t\n")
-			f.fail = func(args []string) bool { return args[0] == "-setautoproxyurl" }
-			if r := primitiveRPC(t, f.d, req); r.OK {
-				t.Fatal("PAC restore failure was hidden")
-			}
-			if !reflect.DeepEqual(f.calls, [][]string{{"-setautoproxystate", "Wi-Fi", "off"}, {"-setautoproxyurl", "Ethernet", url}}) {
-				t.Fatalf("partial restore = %v", f.calls)
-			}
-			data, err := os.ReadFile(pacBackupPathVPNCore)
-			if err != nil || string(data) != retry {
-				t.Fatalf("remaining backup = %q, %v", data, err)
-			}
-			if info, err := os.Stat(pacBackupPathVPNCore); err != nil || info.Mode().Perm() != 0o600 {
-				t.Fatal("PAC retry file must be mode 0600")
-			}
-			f.calls, f.fail = nil, nil
-			if r := primitiveRPC(t, f.d, req); !r.OK {
-				t.Fatal(r.Error)
-			}
-			if !reflect.DeepEqual(f.calls, [][]string{{"-setautoproxyurl", "Ethernet", url}, {"-setautoproxystate", "Ethernet", "on"}}) {
-				t.Fatalf("retry = %v", f.calls)
-			}
-			assertRecoveryFileAbsent(t, pacBackupPathVPNCore)
-		})
-	}
-}
-
-func TestRecoveryRejectsUnsafeOrCorruptFiles(t *testing.T) {
-	f := newRecoveryFixture(t)
-	for _, path := range []string{dnsHandoffStatePathVPNCore, pacBackupPathVPNCore} {
-		target := path + ".original"
-		writeRecoveryFixture(t, target, "unchanged")
-		if err := os.Symlink(target, path); err != nil {
-			t.Fatal(err)
+		if !hasCall(want...) {
+			t.Fatalf("missing expected call %v in %v", want, f.calls)
 		}
 	}
-	startMaintenanceFixture(t, f.d)
-	for _, path := range []string{dnsHandoffStatePathVPNCore, pacBackupPathVPNCore} {
-		if data, err := os.ReadFile(path); err != nil || string(data) != "unchanged" {
-			t.Fatal("link target changed")
-		}
-		if err := os.Remove(path); err != nil {
-			t.Fatal(err)
+	for _, c := range f.calls {
+		if slices.Contains(c, "8.8.4.4") || slices.Contains(c, "Thunderbolt") || slices.Contains(c, "Manual") || (slices.Contains(c, "-setdnsservers") && slices.Contains(c, "Ethernet")) {
+			t.Fatalf("unexpected dirty/forbidden networksetup call: %v", c)
 		}
 	}
-	// Corrupt regular JSON/TSV recovery files are safely quarantined to .corrupt
-	// so they never wedge subsequent boot/connect/DNS operations, whereas
-	// oversized files (rejected before parsing) remain untouched for inspection.
-	writeRecoveryFixture(t, dnsHandoffStatePathVPNCore, "corrupt")
-	writeRecoveryFixture(t, pacBackupPathVPNCore, "corrupt")
-	f.d.reconcileOrphanedHostStateAtStart()
-	for _, path := range []string{dnsHandoffStatePathVPNCore, pacBackupPathVPNCore} {
-		assertRecoveryFileAbsent(t, path)
-		if data, err := os.ReadFile(path + ".corrupt"); err != nil || string(data) != "corrupt" {
-			t.Fatalf("expected quarantined %s.corrupt, got %q (%v)", path, data, err)
-		}
-		if err := os.Remove(path + ".corrupt"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	oversized := strings.Repeat(" ", maxRecoveryBytes+1)
-	writeRecoveryFixture(t, dnsHandoffStatePathVPNCore, oversized)
-	writeRecoveryFixture(t, pacBackupPathVPNCore, oversized)
-	f.d.reconcileOrphanedHostStateAtStart()
-	for _, path := range []string{dnsHandoffStatePathVPNCore, pacBackupPathVPNCore} {
-		if data, err := os.ReadFile(path); err != nil || string(data) != oversized {
-			t.Fatal("oversized recovery state changed")
-		}
-	}
-	if err := os.Remove(dnsHandoffStatePathVPNCore); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(pacBackupPathVPNCore, dnsHandoffStatePathVPNCore+".tmp"); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.d.handleNetworkSetup(Request{Service: "Wi-Fi", Servers: []string{"198.51.100.10"}}); err == nil {
-		t.Fatal("accepted symlink temporary file")
-	}
-	link := filepath.Join(filepath.Dir(pacBackupPathVPNCore), "link")
-	if err := os.Symlink(filepath.Dir(dnsHandoffStatePathVPNCore), link); err != nil {
-		t.Fatal(err)
-	}
-	dnsHandoffStatePathVPNCore = filepath.Join(link, "dns.json")
-	if err := f.d.handleNetworkSetup(Request{Service: "Wi-Fi", Servers: []string{"198.51.100.10"}}); err == nil {
-		t.Fatal("accepted symlink ancestor")
-	}
-	if len(f.calls) != 0 || f.flushes != 0 {
-		t.Fatalf("unexpected host operations: %v", f.calls)
-	}
-}
-
-func TestRecoveryServiceListingFailuresAndInvalidDNS(t *testing.T) {
-	f := newRecoveryFixture(t)
-	const backup = "Wi-Fi\tNo\t(null)\n"
-	writeRecoveryFixture(t, pacBackupPathVPNCore, backup)
-	failedList := func() ([]byte, error) { return nil, errors.New("list unavailable") }
-	networkAllServicesVPNCore = failedList
-	if err := f.d.restoreOrphanedPACBackup(); err == nil {
-		t.Fatal("listing failure was hidden")
-	}
-	if data, err := os.ReadFile(pacBackupPathVPNCore); err != nil || string(data) != backup {
-		t.Fatal("listing failure changed the PAC backup")
-	}
-	if err := (dnsHandoffState{Services: map[string]dnsHandoffRecord{"Wi-Fi": {RestoreServers: []string{"invalid"}}}}).save(); err != nil {
-		t.Fatal(err)
-	}
-	order := networkServiceOrderVPNCore
-	networkServiceOrderVPNCore = failedList
-	if err := f.d.recoverDNSHandoff(); err == nil {
-		t.Fatal("listing failure was hidden")
-	}
-	networkServiceOrderVPNCore = order
-	f.d.reconcileOrphanedHostStateAtStart()
-	st, err := loadDNSHandoff()
-	if err != nil || len(st.Services) != 1 || len(f.calls) != 0 || f.flushes != 0 {
-		t.Fatalf("invalid DNS restore = %+v, %v, calls=%v", st, err, f.calls)
-	}
-}
-
-func TestDNSCaptureAndExplicitReset(t *testing.T) {
-	f := newRecoveryFixture(t)
-	const handoff = "203.0.113.10"
-	req := Request{Service: "Wi-Fi", Servers: []string{handoff}}
-	networkDNSServersVPNCore = func(string) ([]byte, error) { return nil, errors.New("query failed") }
-	if err := f.d.handleNetworkSetup(req); err == nil || len(f.calls) != 0 {
-		t.Fatalf("set DNS after query failure: %v, calls=%v", err, f.calls)
-	}
-	assertRecoveryFileAbsent(t, dnsHandoffStatePathVPNCore)
-	for _, tc := range []struct {
-		output  string
-		restore []string
-	}{
-		{"\n", []string{"Empty"}},
-		{"invalid\n", []string{"Empty"}},
-		{"198.51.100.10\n\n203.0.113.10\n", []string{"198.51.100.10", "203.0.113.10"}},
-		{"198.51.100.10\ninvalid\n", []string{"198.51.100.10"}},
-	} {
-		networkDNSServersVPNCore = func(string) ([]byte, error) { return []byte(tc.output), nil }
-		f.calls = nil
-		if err := f.d.handleNetworkSetup(req); err != nil {
-			t.Fatal(err)
-		}
-		st, err := loadDNSHandoff()
-		if err != nil || !slices.Equal(st.Services["Wi-Fi"].RestoreServers, tc.restore) {
-			t.Fatalf("snapshot = %+v, %v", st, err)
-		}
-		if err := f.d.handleNetworkSetup(Request{Service: "Wi-Fi", Servers: []string{"Empty"}}); err != nil {
-			t.Fatal(err)
-		}
-		assertRecoveryFileAbsent(t, dnsHandoffStatePathVPNCore)
-	}
-	// A corrupt handoff journal is quarantined and must not block an explicit rollback to Empty (DHCP).
-	writeRecoveryFixture(t, dnsHandoffStatePathVPNCore, "{not-json")
+	// Second idle pass MUST NOT disable the restored Ethernet PAC or custom Wi-Fi private DNS.
 	f.calls = nil
-	if err := f.d.handleNetworkSetup(Request{Service: "Wi-Fi", Servers: []string{"Empty"}}); err != nil {
-		t.Fatalf("corrupt journal blocked Empty rollback: %v", err)
-	}
-	if !reflect.DeepEqual(f.calls, [][]string{{"-setdnsservers", "Wi-Fi", "Empty"}}) {
-		t.Fatalf("rollback calls = %v", f.calls)
-	}
-	assertRecoveryFileAbsent(t, dnsHandoffStatePathVPNCore)
-	if data, err := os.ReadFile(dnsHandoffStatePathVPNCore + ".corrupt"); err != nil || string(data) != "{not-json" {
-		t.Fatalf("corrupt DNS journal not quarantined: %q (%v)", data, err)
-	}
-}
-
-func TestPACRecoverySkipsRetirementWhenBackupChangesConcurrently(t *testing.T) {
-	f := newRecoveryFixture(t)
-	writeRecoveryFixture(t, pacBackupPathVPNCore, "Wi-Fi\tNo\t(null)\n")
-	origExec := execCommandContextVPNCore
-	execCommandContextVPNCore = func(ctx context.Context, name string, args ...string) *exec.Cmd {
-		if name == "/usr/sbin/networksetup" && len(args) >= 2 && args[0] == "-setautoproxystate" {
-			// Simulate a concurrent non-helper openconnect replacing the PAC backup mid-restore.
-			next := pacBackupPathVPNCore + ".replacement"
-			writeRecoveryFixture(t, next, "Wi-Fi\tYes\thttps://corp-pac.example.invalid/live.pac\n")
-			if err := os.Rename(next, pacBackupPathVPNCore); err != nil {
-				t.Errorf("replace backup: %v", err)
-			}
+	inspectHostNetVPNCore = func() hostNetSnapshot {
+		return hostNetSnapshot{
+			valid:    true,
+			dirtyDNS: map[string][]string{"Wi-Fi": {"192.168.1.53"}},
+			dirtyPAC: map[string]string{"Ethernet": "https://pac.example/proxy.pac"},
 		}
-		return origExec(ctx, name, args...)
 	}
-	if err := f.d.restoreOrphanedPACBackup(); err != nil {
-		t.Fatalf("restoreOrphanedPACBackup() error = %v", err)
+	if err := f.d.restoreIdleHostState(); err != nil {
+		t.Fatalf("second restoreIdleHostState() = %v", err)
 	}
-	if data, err := os.ReadFile(pacBackupPathVPNCore); err != nil || !strings.Contains(string(data), "live.pac") {
-		t.Fatalf("concurrent live PAC backup was clobbered: %q (%v)", data, err)
-	}
-}
-
-func TestQuarantineRefusesSymlinkDestination(t *testing.T) {
-	f := newRecoveryFixture(t)
-	target := filepath.Join(filepath.Dir(pacBackupPathVPNCore), "victim.txt")
-	writeRecoveryFixture(t, target, "keep")
-	writeRecoveryFixture(t, pacBackupPathVPNCore, "corrupt")
-	if err := os.Symlink(target, pacBackupPathVPNCore+".corrupt"); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.d.restoreOrphanedPACBackup(); err == nil {
-		t.Fatal("quarantine accepted symlink destination")
-	}
-	if data, err := os.ReadFile(target); err != nil || string(data) != "keep" {
-		t.Fatalf("symlink quarantine target modified: %q (%v)", data, err)
+	for _, c := range f.calls {
+		if c[0] == "/usr/sbin/networksetup" {
+			t.Fatalf("second idle pass mutated custom DNS or restored PAC: %v", f.calls)
+		}
 	}
 }
 
-func TestRestoreIdleHostStateRPCUnifiesDNSResolversAndPAC(t *testing.T) {
-	// Proves RestoreIdleHostState / net.dns resolver_cleanup (used by wave-tun stop
-	// and wave-tun down <last>) executes the exact same unified idempotent routine
-	// as vpn-core boot recovery: restoring DNS handoff, PAC backup, and managed
-	// /etc/resolver/* files with zero persistent residue while preserving fail-closed PF.
+func TestRestoreIdleHostStateCleanFastPathMakesZeroNetworksetupCalls(t *testing.T) {
 	f := newRecoveryFixture(t)
-	restoreReq := Request{Action: "net.dns", NetDNS: &NetDNSRequest{Op: "resolver_cleanup"}}
+	if err := f.d.restoreIdleHostState(); err != nil {
+		t.Fatalf("restoreIdleHostState() = %v", err)
+	}
+	for _, c := range f.calls {
+		if c[0] == "/usr/sbin/networksetup" || c[0] == "/usr/sbin/scutil" {
+			t.Fatalf("clean host should not call networksetup/scutil, got %v", f.calls)
+		}
+	}
+	if f.flushes != 0 {
+		t.Fatalf("clean host should not flush DNS cache, got %d", f.flushes)
+	}
+}
 
-	// 1. Seed DNS handoff journal, PAC backup, managed + foreign /etc/resolver/* files.
-	if err := (dnsHandoffState{Services: map[string]dnsHandoffRecord{
-		"Wi-Fi": {AppliedServers: []string{"203.0.113.10"}, RestoreServers: []string{"Empty"}},
-	}}).save(); err != nil {
+func TestClearFailClosedHandlesOrphanRulesAndStaleRebootToken(t *testing.T) {
+	t.Run("orphan rules without state file are flushed at boot", func(t *testing.T) {
+		f := newRecoveryFixture(t)
+		oldPF := pfctlVPNCore
+		t.Cleanup(func() { pfctlVPNCore = oldPF })
+		var pfCalls [][]string
+		pfctlVPNCore = func(args []string, stdin string) ([]byte, error) {
+			pfCalls = append(pfCalls, slices.Clone(args))
+			if slices.Contains(args, "-sr") {
+				return []byte("block drop out quick on en0 to <failclosed>\n"), nil
+			}
+			return nil, nil
+		}
+		f.d.rearmFailClosedAtBoot()
+		want := [][]string{
+			{"-a", legacyFailClosedAnchorVPNCore, "-sr"},
+			{"-a", legacyFailClosedAnchorVPNCore, "-F", "all"},
+		}
+		if !reflect.DeepEqual(pfCalls, want) {
+			t.Fatalf("calls = %v, want %v", pfCalls, want)
+		}
+	})
+
+	t.Run("stale token after reboot still removes state file on clear", func(t *testing.T) {
+		f := newRecoveryFixture(t)
+		writeRecoveryFixture(t, legacyFailClosedStatePathVPNCore, `{"enabled":true,"entries":["104.18.32.47/32"],"token":"99999"}`)
+		oldPF := pfctlVPNCore
+		t.Cleanup(func() { pfctlVPNCore = oldPF })
+		pfctlVPNCore = func(args []string, stdin string) ([]byte, error) {
+			if slices.Contains(args, "-X") {
+				return []byte("pfctl: Invalid token\n"), errors.New("exit 1")
+			}
+			return nil, nil
+		}
+		if err := f.d.clearFailClosed(); err != nil {
+			t.Fatalf("stale token should not fail clearFailClosed: %v", err)
+		}
+		if _, err := os.Lstat(legacyFailClosedStatePathVPNCore); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("failclosed.json should be deleted after flush + stale token")
+		}
+	})
+}
+
+func TestRestoreIdleHostStateSkipsActiveTunnels(t *testing.T) {
+	f := newRecoveryFixture(t)
+	liveProcessCheckVPNCore = func(name string) bool { return name == "sing-box" || name == "openconnect" }
+	inspectHostNetVPNCore = func() hostNetSnapshot {
+		return hostNetSnapshot{valid: true, dirtyDNS: map[string][]string{"Wi-Fi": {"172.19.0.2"}}, dirtyPAC: map[string]string{"Wi-Fi": "http://127.0.0.1:45123/proxy.pac"}, staleScutilIDs: []string{"11111111-2222-3333-4444-555555555555"}}
+	}
+	if err := f.d.restoreIdleHostState(); err != nil {
+		t.Fatalf("restoreIdleHostState() = %v", err)
+	}
+	for _, c := range f.calls {
+		if c[0] == "/usr/sbin/networksetup" || c[0] == "/usr/sbin/scutil" {
+			t.Fatalf("must not touch DNS/PAC/scutil while tunnels are active: %v", f.calls)
+		}
+	}
+}
+
+func TestInspectHostNetScutilParsesDirtyDNSAndPACAndStaleKeys(t *testing.T) {
+	f := newRecoveryFixture(t)
+	oldIfs := netInterfacesVPNCore
+	t.Cleanup(func() { netInterfacesVPNCore = oldIfs })
+	netInterfacesVPNCore = func() ([]net.Interface, error) {
+		return []net.Interface{{Name: "en0"}, {Name: "utun4"}}, nil
+	}
+	inspectHostNetVPNCore = inspectHostNetScutil
+	callIdx := 0
+	f.out = func(name string, args []string) string {
+		callIdx++
+		if callIdx == 1 {
+			return strings.Join([]string{
+				"  subKey [0] = Setup:/Network/Service/SVC-WIFI",
+				"  subKey [1] = Setup:/Network/Service/SVC-ETH",
+				"  subKey [2] = Setup:/Network/Service/SVC-WIFI/DNS",
+				"  subKey [3] = Setup:/Network/Service/SVC-WIFI/Proxies",
+				"  subKey [4] = State:/Network/Service/11111111-2222-3333-4444-555555555555/DNS",
+				"  subKey [5] = State:/Network/Service/22222222-2222-3333-4444-555555555555/DNS",
+			}, "\n")
+		}
+		return strings.Join([]string{
+			"<dictionary> {",
+			"  UserDefinedName : Wi-Fi",
+			"}",
+			"<dictionary> {",
+			"  UserDefinedName : Ethernet",
+			"}",
+			"<dictionary> {",
+			"  ServerAddresses : <array> {",
+			"    0 : 8.8.4.4",
+			"  }",
+			"}",
+			"<dictionary> {",
+			"  ProxyAutoConfigEnable : 1",
+			"  ProxyAutoConfigURLString : http://127.0.0.1:45123/proxy.pac",
+			"}",
+			"<dictionary> {",
+			"  ConfirmedServiceID : 11111111-2222-3333-4444-555555555555",
+			"  InterfaceName : utun9",
+			"}",
+			"<dictionary> {",
+			"  ConfirmedServiceID : 22222222-2222-3333-4444-555555555555",
+			"  InterfaceName : utun4",
+			"}",
+		}, "\n")
+	}
+	snap := inspectHostNetScutil()
+	if !snap.valid || !slices.Equal(snap.dirtyDNS["Wi-Fi"], []string{"8.8.4.4"}) || snap.dirtyPAC["Wi-Fi"] != "http://127.0.0.1:45123/proxy.pac" || !slices.Equal(snap.staleScutilIDs, []string{"11111111-2222-3333-4444-555555555555"}) {
+		t.Fatalf("unexpected snapshot (live foreign utun4 must NOT be flagged stale): %+v", snap)
+	}
+	if _, ok := snap.dirtyDNS["Ethernet"]; ok {
+		t.Fatalf("clean Ethernet falsely marked dirty: %+v", snap)
+	}
+	if _, ok := snap.dirtyPAC["Ethernet"]; ok {
+		t.Fatalf("clean Ethernet PAC falsely marked dirty: %+v", snap)
+	}
+	// If netInterfacesVPNCore fails, NO State:/Network/Service/<UUID> key may be classified as stale!
+	callIdx = 0
+	netInterfacesVPNCore = func() ([]net.Interface, error) { return nil, errors.New("if err") }
+	if errSnap := inspectHostNetScutil(); len(errSnap.staleScutilIDs) != 0 {
+		t.Fatalf("must preserve scutil keys when net.Interfaces fails: %+v", errSnap.staleScutilIDs)
+	}
+}
+
+func TestCheckStatePathRejectsSymlinksAndRelativePaths(t *testing.T) {
+	root := resolvedTempDir(t)
+	target := filepath.Join(root, "real.json")
+	link := filepath.Join(root, "link.json")
+	if err := os.WriteFile(target, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	const oldPAC = "https://corp-pac.example.invalid/original.pac"
-	writeRecoveryFixture(t, pacBackupPathVPNCore, "Wi-Fi\tYes\t"+oldPAC+"\n")
-	ownedResolver := filepath.Join(resolverDirVPNCore, "corp.example.invalid")
-	foreignResolver := filepath.Join(resolverDirVPNCore, "other.example.invalid")
-	writeRecoveryFixture(t, ownedResolver, "# Added by openconnect-tun DNS shim\nnameserver 198.51.100.10\n")
-	writeRecoveryFixture(t, foreignResolver, "# Foreign resolver\nnameserver 198.51.100.20\n")
-
-	// 2. While a sing-box tunnel is still live, idle restore must NOT strip Wi-Fi DNS,
-	//    but still cleans orphaned OpenConnect resolvers and PAC when openconnect is down.
-	liveProcessCheckVPNCore = func(name string) bool { return name == "sing-box" }
-	if r := primitiveRPC(t, f.d, restoreReq); !r.OK {
-		t.Fatalf("restore RPC (sing-box live) error = %s", r.Error)
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
 	}
-	assertRecoveryFileAbsent(t, ownedResolver)
-	assertRecoveryFileAbsent(t, pacBackupPathVPNCore)
-	if _, err := os.Stat(dnsHandoffStatePathVPNCore); err != nil {
-		t.Fatalf("dns-handoff.json was removed while sing-box is live: %v", err)
+	if err := checkStatePath("relative.json"); err == nil {
+		t.Fatal("relative path accepted")
 	}
-	if !reflect.DeepEqual(f.calls, [][]string{
-		{"-setautoproxyurl", "Wi-Fi", oldPAC},
-		{"-setautoproxystate", "Wi-Fi", "on"},
-	}) {
-		t.Fatalf("unexpected calls while sing-box live: %v", f.calls)
+	if _, err := readStateFile(link); err == nil {
+		t.Fatal("symlink read accepted")
 	}
-
-	// 3. Re-seed PAC + resolver, stop all tunnels -> unified restore cleans ALL 3 artifacts.
-	writeRecoveryFixture(t, pacBackupPathVPNCore, "Wi-Fi\tNo\t(null)\n")
-	writeRecoveryFixture(t, ownedResolver, "# Added by openconnect-tun public bypass\n")
-	f.calls, f.flushes = nil, 0
-	liveProcessCheckVPNCore = func(string) bool { return false }
-	if r := primitiveRPC(t, f.d, restoreReq); !r.OK {
-		t.Fatalf("restore RPC (all idle) error = %s", r.Error)
-	}
-	assertRecoveryFileAbsent(t, dnsHandoffStatePathVPNCore)
-	assertRecoveryFileAbsent(t, pacBackupPathVPNCore)
-	assertRecoveryFileAbsent(t, ownedResolver)
-	if data, err := os.ReadFile(foreignResolver); err != nil || !strings.Contains(string(data), "Foreign resolver") {
-		t.Fatalf("foreign resolver altered: %q (%v)", data, err)
-	}
-	if !reflect.DeepEqual(f.calls, [][]string{
-		{"-setdnsservers", "Wi-Fi", "Empty"},
-		{"-setautoproxystate", "Wi-Fi", "off"},
-	}) || f.flushes != 1 {
-		t.Fatalf("idle restore calls=%v flushes=%d", f.calls, f.flushes)
-	}
-
-	// 4. Repeat call when already clean is a strict idempotent no-op.
-	f.calls, f.flushes = nil, 0
-	if r := primitiveRPC(t, f.d, restoreReq); !r.OK {
-		t.Fatalf("second restore RPC error = %s", r.Error)
-	}
-	if len(f.calls) != 0 || f.flushes != 0 {
-		t.Fatalf("idempotent repeat mutated host state: calls=%v flushes=%d", f.calls, f.flushes)
+	if err := removeStateFile(link); err == nil {
+		t.Fatal("symlink remove accepted")
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
@@ -36,7 +35,7 @@ func TestCatalogAndRoutingRulesValidationAndRefusalCodes(t *testing.T) {
 		return cfg
 	}
 
-	t.Run("valid catalog, routing.rules, and fail_closed when", func(t *testing.T) {
+	t.Run("valid catalog, routing.rules, and legacy fail_closed JSON tolerated", func(t *testing.T) {
 		cfg := base()
 		cfg.Catalog = map[string]CatalogEntry{
 			"fin-labels": {When: `labelPrefix("fin-", "banka", "bankb", "fina", "finb", "finx")`},
@@ -50,14 +49,7 @@ func TestCatalogAndRoutingRulesValidationAndRefusalCodes(t *testing.T) {
 				Description: "Route Russian bank .com/.st domains direct",
 			},
 		}
-		cfg.FailClosed = &FailClosedConfig{
-			Rules: []failclosed.Service{
-				{
-					Name: "custom-ai",
-					When: `satisfiesAll(hasSuffix("secret-ai.example"), not(ref("trusted-us")))`,
-				},
-			},
-		}
+		cfg.FailClosed = json.RawMessage(`{"enabled":true,"services":[{"name":"codex"}]}`)
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("Validate() unexpected error: %v", err)
 		}
@@ -231,10 +223,6 @@ func TestEvalHostPrecedenceAndExplainTrace(t *testing.T) {
 			Action: RoutingActionDirect,
 		},
 	}
-	cfg.FailClosed = &FailClosedConfig{
-		AllowedTunnels: []string{"amnezia/us"},
-		Services:       []FailClosedServiceRef{{Name: "codex"}},
-	}
 
 	res, err := cfg.EvalHost("secure.banka-online.com", nil, []string{"amnezia/us"})
 	if err != nil {
@@ -242,13 +230,5 @@ func TestEvalHostPrecedenceAndExplainTrace(t *testing.T) {
 	}
 	if res.Action != RoutingActionDirect || res.Outbound != "direct" || res.DNSServer != "dns-direct" || res.MatchedRuleID != "fin-com" || res.WinningTrace == nil || !res.WinningTrace.Matched {
 		t.Fatalf("unexpected eval result for secure.banka-online.com: %+v", res)
-	}
-
-	blocked, err := cfg.EvalHost("api.openai.com", nil, []string{"fortinetz/tr"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if blocked.Action != RoutingActionReject || !blocked.Guard.Blocked || blocked.Guard.MatchedService != "codex" {
-		t.Fatalf("expected codex blocked on fortinetz/tr, got %+v", blocked)
 	}
 }

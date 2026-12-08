@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -893,4 +894,92 @@ func (c *Coordinator) Status(ctx context.Context) (StackStatus, error) {
 		return StackReport{State: stateFor(activeOnly(all)), Members: all}, err
 	})
 	return StackStatus{State: report.State, Members: report.Members}, err
+}
+
+func mergeActiveWithTrackedInactive(active, saved []MemberState, removedServer string) []MemberState {
+	seen := map[string]bool{}
+	if removedServer != "" {
+		seen[removedServer] = true
+	}
+	out := make([]MemberState, 0, len(active)+len(saved))
+	for _, m := range active {
+		if m.Spec.Server != removedServer {
+			out, seen[m.Spec.Server] = append(out, m), true
+		}
+	}
+	for _, m := range saved {
+		if seen[m.Spec.Server] {
+			continue
+		}
+		cp := m
+		cp.Active = false
+		if cp.Status == "" || cp.Status == "active" {
+			cp.Status = "reconnecting"
+		}
+		out, seen[cp.Spec.Server] = append(out, cp), true
+	}
+	sortMembers(out)
+	return out
+}
+
+func sortMembers(members []MemberState) {
+	slices.SortStableFunc(members, func(a, b MemberState) int {
+		if a.Spec.Role != b.Spec.Role {
+			if a.Spec.Role == "overlay" {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Spec.Selector, b.Spec.Selector)
+	})
+}
+
+func setAppliedFragments(m *MemberState, r RoutingFragment, d DNSFragment) {
+	if m == nil {
+		return
+	}
+	mr, md := MergeFragments([]PreparedMember{{Routing: r, DNS: d}})
+	m.AppliedRouting = &RoutingFragment{
+		RouteExcludes: append([]string(nil), mr.RouteExcludes...), IncludeRoutes: append([]string(nil), mr.IncludeRoutes...),
+		BypassSuffixes: append([]string(nil), mr.BypassSuffixes...), DirectProcess: append([]string(nil), mr.DirectProcess...),
+	}
+	m.AppliedDNS = &DNSFragment{
+		Domains: append([]string(nil), md.Domains...), BypassDomains: append([]string(nil), md.BypassDomains...),
+		Nameservers: append([]string(nil), md.Nameservers...), SystemServers: append([]string(nil), md.SystemServers...), Interface: md.Interface,
+	}
+}
+
+func sameEgressInstance(live, prev MemberState) bool {
+	if live.Spec.Server != prev.Spec.Server || !live.Active || !prev.Active {
+		return false
+	}
+	hasID := false
+	if live.SessionID != "" || prev.SessionID != "" {
+		if live.SessionID != prev.SessionID {
+			return false
+		}
+		hasID = true
+	}
+	if live.PID > 0 || prev.PID > 0 {
+		if live.PID != prev.PID {
+			return false
+		}
+		hasID = true
+	}
+	return hasID
+}
+
+func preserveAppliedFragments(live MemberState, saved []MemberState) MemberState {
+	if live.Spec.Role != "egress" || !live.Active {
+		return live
+	}
+	for _, prev := range saved {
+		if sameEgressInstance(live, prev) {
+			if prev.AppliedRouting != nil && prev.AppliedDNS != nil {
+				setAppliedFragments(&live, *prev.AppliedRouting, *prev.AppliedDNS)
+			}
+			return live
+		}
+	}
+	return live
 }

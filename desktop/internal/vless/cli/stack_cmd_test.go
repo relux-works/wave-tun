@@ -238,7 +238,7 @@ func TestStackPreparationPreservesPreviousRenderAndUsesExplicitFragments(t *test
 		lookPathFunc, resolveLaunchModeCLI, resolveRenderOptionsCLI, refreshSourceFunc = oldLookup, oldLaunch, oldRender, oldRefresh
 	}()
 	spec := stack.MemberSpec{Selector: "amnezia/us", Server: "amnezia", Profile: "us", Kind: stack.ProviderVLESS, Role: "egress"}
-	prepared, err := New(io.Discard, io.Discard).prepareStackTUN(context.Background(), cfg, path, spec, stack.RoutingFragment{RouteExcludes: []string{"203.0.113.1/32"}}, stack.DNSFragment{Domains: []string{"corp.example"}, Nameservers: []string{"10.20.0.53"}}, false)
+	prepared, err := New(io.Discard, io.Discard).prepareStackTUN(context.Background(), cfg, path, spec, stack.RoutingFragment{RouteExcludes: []string{"203.0.113.1/32"}}, stack.DNSFragment{Domains: []string{"corp.example"}, Nameservers: []string{"10.20.0.53"}}, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -491,14 +491,6 @@ func TestReconcileStackTUNReusesActiveAWGConfigWithoutNegotiate(t *testing.T) {
 		t.Fatal("tryReuseActiveAWGRuntime must refuse mismatched session vs awg.json endpoint")
 	}
 	activeSess.ProfileEndpoint = "198.51.100.10:51820"
-	// (e) Endpoint on dead-endpoint cooldown must NOT reuse.
-	if err := awg.MarkEndpointDead(eff.CacheDir, "198.51.100.10:51820", "amnezia/us", "handshake_timeout", time.Hour, time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}, nil); ok {
-		t.Fatal("tryReuseActiveAWGRuntime must refuse endpoint on cooldown")
-	}
-	_ = awg.ClearEndpointCooldown(eff.CacheDir, "198.51.100.10:51820", time.Now().UTC())
 	// (f) Active sibling profile must carry its true ID/server code and respect eligibleCatalog exclusions.
 	eastCatalog := model.Profile{
 		ID: "amnezia-us-east", Name: "USA East", CountryCode: "US",

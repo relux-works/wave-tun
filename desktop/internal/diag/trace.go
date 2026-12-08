@@ -14,8 +14,6 @@ import (
 	"sync"
 	"time"
 	"unicode"
-
-	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
 type TraceOptions struct {
@@ -257,33 +255,6 @@ func Trace(ctx context.Context, d Deps, opts TraceOptions) (TraceReport, error) 
 					activeTunnels = append(activeTunnels, s.Name+"/"+s.Profile)
 				}
 			}
-		}
-	}
-	evalCtx := dsl.EvalContext{Host: host, IPs: ips, ActiveTunnels: activeTunnels}
-	// Policy coverage is distinct from the live enforcement fact above.
-	for _, svc := range c.Policy.Services {
-		match := false
-		for _, domain := range append(append([]string{}, svc.Domains...), svc.Hosts...) {
-			if suffixMatch(host, domain) {
-				match = true
-			}
-		}
-		for _, cidr := range svc.CIDRs {
-			match = match || containsIP(ips, cidr)
-		}
-		if !match && strings.TrimSpace(svc.When) != "" {
-			if parsed, perr := dsl.Parse(svc.When); perr == nil {
-				if resolved, rerr := dsl.Resolve(parsed, c.Catalog); rerr == nil {
-					if ok, _ := resolved.Eval(evalCtx); ok {
-						match = true
-					}
-				}
-			}
-		}
-		if c.Policy.Enabled && match {
-			r.Guard.HostProtected = true
-			r.Guard.MatchedService = svc.Name
-			break
 		}
 	}
 	if c.EvalDSL != nil {

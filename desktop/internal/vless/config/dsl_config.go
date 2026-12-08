@@ -393,42 +393,6 @@ func (c ProjectConfig) ValidateDSL(strict bool) error {
 		}
 	}
 
-	if c.FailClosed != nil {
-		if strict && len(knownTunnels) > 0 && len(c.FailClosed.AllowedTunnels) > 0 {
-			if err := dsl.ValidateTunnelList(c.FailClosed.AllowedTunnels, knownTunnels); err != nil {
-				return dsl.WithPath(err, "fail_closed.allowed_tunnels")
-			}
-		}
-		fcCatKeys := make([]string, 0, len(c.FailClosed.Catalog))
-		for k := range c.FailClosed.Catalog {
-			fcCatKeys = append(fcCatKeys, k)
-		}
-		sort.Strings(fcCatKeys)
-		for _, k := range fcCatKeys {
-			svc := c.FailClosed.Catalog[k]
-			if err := validateFailClosedServiceDSL("fail_closed.catalog."+k, svc.When, svc.AllowedTunnels, resolvedCatalog, knownTunnels, strict); err != nil {
-				return err
-			}
-		}
-		for i, svc := range c.FailClosed.Rules {
-			path := fmt.Sprintf("fail_closed.rules[%d]", i)
-			if svc.Name != "" {
-				path = "fail_closed.rules." + svc.Name
-			}
-			if err := validateFailClosedServiceDSL(path, svc.When, svc.AllowedTunnels, resolvedCatalog, knownTunnels, strict); err != nil {
-				return err
-			}
-		}
-		for i, ref := range c.FailClosed.Services {
-			if ref.Service != nil {
-				path := fmt.Sprintf("fail_closed.services[%d]", i)
-				if err := validateFailClosedServiceDSL(path, ref.Service.When, ref.Service.AllowedTunnels, resolvedCatalog, knownTunnels, strict); err != nil {
-					return err
-				}
-			}
-		}
-	}
-
 	return nil
 }
 
@@ -445,32 +409,6 @@ func compileCheckAllTunnelContexts(resolved *dsl.Expr, knownTunnels []string) er
 		if _, err := dsl.CompileSingBoxDNS(resolved, opts); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func validateFailClosedServiceDSL(path, when string, allowedTunnels []string, resolvedCatalog map[string]*dsl.Expr, knownTunnels []string, strict bool) error {
-	if strict && len(knownTunnels) > 0 && len(allowedTunnels) > 0 {
-		if err := dsl.ValidateTunnelList(allowedTunnels, knownTunnels); err != nil {
-			return dsl.WithPath(err, path+".allowed_tunnels")
-		}
-	}
-	if strings.TrimSpace(when) == "" {
-		return nil
-	}
-	parsed, err := dsl.Parse(when)
-	if err != nil {
-		return dsl.WithPath(err, path+".when")
-	}
-	resolved, err := dsl.Resolve(parsed, resolvedCatalog)
-	if err != nil {
-		return dsl.WithPath(err, path+".when")
-	}
-	if err := dsl.ValidateTunnels(resolved, knownTunnels); err != nil {
-		return dsl.WithPath(err, path+".when")
-	}
-	if err := compileCheckAllTunnelContexts(resolved, knownTunnels); err != nil {
-		return dsl.WithPath(err, path+".when")
 	}
 	return nil
 }
@@ -761,126 +699,7 @@ func (c ProjectConfig) EvalHost(host string, ips []netip.Addr, activeTunnels []s
 		MatchedSource: "default",
 	}
 
-	// 1. Evaluate fail_closed guard policy independently for route stage and DNS stage.
 	bypassExcludes := c.NormalizedBypassExcludes()
-	var (
-		routeGuardProxyName  string
-		routeGuardProxyTrace *dsl.ExplainTrace
-		dnsGuardBlocked      bool
-		dnsGuardProxyExc     bool
-	)
-	if c.FailClosed != nil {
-		fcPolicy, fcErr := c.FailClosedPolicy()
-		if fcErr != nil {
-			return HostEvalResult{}, fcErr
-		}
-		res.Guard.Enabled = fcPolicy.Enabled
-		res.Guard.AllowedTunnels = append([]string(nil), fcPolicy.AllowedTunnels...)
-		if fcPolicy.Enabled {
-			for _, svc := range fcPolicy.Services {
-				domainMatched := false
-				for _, d := range append(append([]string(nil), svc.Domains...), svc.Hosts...) {
-					if evalSuffixMatch(normHost, d) {
-						domainMatched = true
-						break
-					}
-				}
-				cidrMatched := false
-				for _, cidr := range svc.CIDRs {
-					if pfx, perr := netip.ParsePrefix(cidr); perr == nil {
-						for _, ip := range allIPs {
-							if pfx.Contains(ip) {
-								cidrMatched = true
-								break
-							}
-						}
-					}
-					if cidrMatched {
-						break
-					}
-				}
-				whenRouteMatched := false
-				whenDNSMatched := false
-				var whenTrace *dsl.ExplainTrace
-				if strings.TrimSpace(svc.When) != "" {
-					parsed, perr := dsl.Parse(svc.When)
-					if perr != nil {
-						return HostEvalResult{}, dsl.WithPath(perr, "fail_closed."+svc.Name+".when")
-					}
-					resolved, rerr := dsl.Resolve(parsed, resolvedCatalog)
-					if rerr != nil {
-						return HostEvalResult{}, dsl.WithPath(rerr, "fail_closed."+svc.Name+".when")
-					}
-					ok, tr := resolved.Eval(evalCtx)
-					if ok {
-						whenRouteMatched = true
-						trCopy := tr
-						whenTrace = &trCopy
-					}
-					if dok, _ := resolved.EvalDNS(evalCtx); dok {
-						whenDNSMatched = true
-					}
-				}
-
-				routeMatched := domainMatched || cidrMatched || whenRouteMatched
-				dnsMatched := domainMatched || whenDNSMatched
-				if !routeMatched && !dnsMatched {
-					continue
-				}
-
-				res.Guard.Protected = true
-				if res.Guard.MatchedService == "" {
-					res.Guard.MatchedService = svc.Name
-					res.Guard.Trace = whenTrace
-				}
-
-				if len(svc.AllowedTunnels) > 0 {
-					disallowed := len(activeTunnels) > 0 && !svc.AllowsTunnel(activeTunnels...)
-					if disallowed {
-						if dnsMatched {
-							dnsGuardBlocked = true
-						}
-						if routeMatched && !res.Guard.Blocked {
-							res.Guard.Blocked = true
-							res.Guard.MatchedService = svc.Name
-							res.Guard.Trace = whenTrace
-							res.Action = RoutingActionReject
-							res.Outbound = "reject"
-							res.MatchedSource = "fail_closed"
-							res.MatchedRuleID = svc.Name
-							res.MatchedDetail = fmt.Sprintf("active tunnel not in allowed_tunnels %v", svc.AllowedTunnels)
-							res.WinningTrace = whenTrace
-						}
-					} else {
-						if dnsMatched {
-							dnsGuardProxyExc = true
-						}
-						if routeMatched && routeGuardProxyName == "" {
-							routeGuardProxyName = svc.Name
-							routeGuardProxyTrace = whenTrace
-						}
-					}
-				} else if whenRouteMatched || whenDNSMatched {
-					// Pure `when` guard without allowed_tunnels (e.g. embeds not(inTunnel(...))):
-					// matches act as reject rules in singbox/dsl_compile.go.
-					if whenDNSMatched {
-						dnsGuardBlocked = true
-					}
-					if whenRouteMatched && !res.Guard.Blocked {
-						res.Guard.Blocked = true
-						res.Guard.MatchedService = svc.Name
-						res.Guard.Trace = whenTrace
-						res.Action = RoutingActionReject
-						res.Outbound = "reject"
-						res.MatchedSource = "fail_closed"
-						res.MatchedRuleID = svc.Name
-						res.MatchedDetail = "matched fail_closed when predicate"
-						res.WinningTrace = whenTrace
-					}
-				}
-			}
-		}
-	}
 
 	// Evaluate all routing.rules for both route and DNS stages.
 	rules := c.RoutingRules()
@@ -921,22 +740,8 @@ func (c ProjectConfig) EvalHost(host string, ips []netip.Addr, activeTunnels []s
 	}
 
 	// Compute DNS stage verdict independently (exact parity with sing-box dns.rules).
-	res.DNSServer = computeDNSVerdict(normHost, dnsGuardBlocked, dnsGuardProxyExc, bypassExcludes, firstMatchedDNSRule, c.NormalizedBypassSuffixes())
+	res.DNSServer = computeDNSVerdict(normHost, false, false, bypassExcludes, firstMatchedDNSRule, c.NormalizedBypassSuffixes())
 
-	if res.Guard.Blocked {
-		return res, nil
-	}
-
-	// 2. Route stage: proxy exceptions (allowed guard services + bypass_exclude_suffixes).
-	if routeGuardProxyName != "" {
-		res.Action = RoutingActionProxy
-		res.Outbound = "proxy"
-		res.MatchedSource = "fail_closed_proxy_exception"
-		res.MatchedRuleID = routeGuardProxyName
-		res.MatchedDetail = "guarded service forced through proxy"
-		res.WinningTrace = routeGuardProxyTrace
-		return res, nil
-	}
 	for _, ex := range bypassExcludes {
 		if evalSuffixMatch(normHost, ex) {
 			res.Action = RoutingActionProxy

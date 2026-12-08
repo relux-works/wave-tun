@@ -92,16 +92,6 @@ func collectCoexistenceWithIO(
 		snap.ProcessCommandsRaw = string(out)
 	}
 
-	if cfgPresent {
-		if policy, err := cfg.FailClosedPolicy(); err == nil {
-			for _, svc := range policy.Services {
-				if name := strings.TrimSpace(svc.Name); name != "" {
-					snap.ExtraAgentTargets = append(snap.ExtraAgentTargets, name)
-				}
-			}
-		}
-	}
-
 	if hio.homeDir != nil {
 		if home, err := hio.homeDir(); err == nil && home != "" {
 			plistPath := filepath.Join(home, "Library", "Preferences", "com.adguard.mac.adguard.plist")
@@ -169,7 +159,7 @@ func collectCoexistenceWithIO(
 				}
 			}
 			if hio.resolveIP != nil {
-				probeCriticalHostsDNS(ctx, &snap, criticalDNSProbeHosts(cfg, watchdogDNSProbeMaxHosts, false), hio.resolveIP)
+				probeCriticalHostsDNS(ctx, &snap, []string{"dns.google", "cloudflare.com"}, hio.resolveIP)
 			}
 		}
 	}

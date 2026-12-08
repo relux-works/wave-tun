@@ -240,15 +240,15 @@ func (d *serviceDaemon) handleSingBoxStart(request Request, logFile *os.File) (i
 }
 
 func (d *serviceDaemon) startPreparedSingBox(request Request, logFile *os.File, dir, configPath, slot string) (int, string, error) {
-	writer := newPassedLogWriter(logFile, request.LogMaxLines)
 	cmd := execCommandVPNCore(d.cfg.ToolPath("sing-box"), "run", "-c", configPath)
 	cmd.Env = singBoxChildEnv(os.Environ())
-	cmd.Stdout = writer
-	cmd.Stderr = writer
-	return d.startManagedChildWithSlot(cmd, request.SetPGID, "", slot, func() {
-		_ = writer.Close()
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	pid, handle, err := d.startManagedChildWithSlot(cmd, request.SetPGID, "", slot, func() {
 		_ = os.RemoveAll(dir)
 	}, "sing-box")
+	_ = logFile.Close()
+	return pid, handle, err
 }
 
 func singBoxChildEnv(base []string) []string {

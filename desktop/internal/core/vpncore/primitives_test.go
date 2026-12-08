@@ -273,8 +273,6 @@ func TestPrimitiveReadActionsBypassMutationAndDrain(t *testing.T) {
 	fixture := newVerificationFixture(t)
 	d.cfg.HelperDir = fixture.cfg.HelperDir
 	d.socketVerification = fixture.dependencies
-	pf := &fakePF{}
-	d.failClosed = newTestManager(t, pf)
 	d.mutation.Lock()
 	defer d.mutation.Unlock()
 	d.drainStateMu.Lock()
@@ -298,13 +296,20 @@ func TestPrimitiveDNSAndRouteRoundTrip(t *testing.T) {
 	d := primitiveDaemon(t)
 	stateDir := resolvedTempDir(t)
 	oldContext, oldOrder, oldResolver, oldRoute := execCommandContextVPNCore, networkServiceOrderVPNCore, resolverDirVPNCore, runNetRouteVPNCore
-	oldDNSState, oldPACState := dnsHandoffStatePathVPNCore, pacBackupPathVPNCore
+	oldDNSState, oldPACState, oldFCState := dnsHandoffStatePathVPNCore, pacBackupPathVPNCore, legacyFailClosedStatePathVPNCore
+	oldInspect, oldLive := inspectHostNetVPNCore, liveProcessCheckVPNCore
 	defer func() {
 		execCommandContextVPNCore, networkServiceOrderVPNCore, resolverDirVPNCore, runNetRouteVPNCore = oldContext, oldOrder, oldResolver, oldRoute
-		dnsHandoffStatePathVPNCore, pacBackupPathVPNCore = oldDNSState, oldPACState
+		dnsHandoffStatePathVPNCore, pacBackupPathVPNCore, legacyFailClosedStatePathVPNCore = oldDNSState, oldPACState, oldFCState
+		inspectHostNetVPNCore, liveProcessCheckVPNCore = oldInspect, oldLive
 	}()
 	dnsHandoffStatePathVPNCore = filepath.Join(stateDir, "dns-handoff.json")
 	pacBackupPathVPNCore = filepath.Join(stateDir, "pac-proxy-backup.tsv")
+	legacyFailClosedStatePathVPNCore = filepath.Join(stateDir, "failclosed.json")
+	liveProcessCheckVPNCore = func(string) bool { return false }
+	inspectHostNetVPNCore = func() hostNetSnapshot {
+		return hostNetSnapshot{valid: true, dirtyDNS: map[string][]string{"Wi-Fi": {"1.1.1.1"}}, dirtyPAC: map[string]string{}}
+	}
 	var commands [][]string
 	execCommandContextVPNCore = func(ctx context.Context, name string, args ...string) *exec.Cmd {
 		commands = append(commands, append([]string{name}, args...))
@@ -373,25 +378,8 @@ func TestPrimitiveDNSAndRouteRoundTrip(t *testing.T) {
 	}
 }
 
-func TestPrimitivePFAndBinPins(t *testing.T) {
+func TestPrimitiveBinPins(t *testing.T) {
 	d := primitiveDaemon(t)
-	pf := &fakePF{}
-	d.failClosed = newTestManager(t, pf)
-	if r := primitiveRPC(t, d, Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "apply", FailClosed: &goodReq}}); !r.OK {
-		t.Fatal(r.Error)
-	}
-	if len(pf.calls) == 0 {
-		t.Fatal("PF apply was not delegated")
-	}
-	if r := primitiveRPC(t, d, Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "status"}}); !r.OK || r.FailClosed == nil || !r.FailClosed.Enabled {
-		t.Fatalf("PF status lost: %+v", r)
-	}
-	if r := primitiveRPC(t, d, Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "clear"}}); !r.OK {
-		t.Fatal(r.Error)
-	}
-	if r := primitiveRPC(t, d, Request{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "status"}}); !r.OK || r.FailClosed == nil || r.FailClosed.Enabled {
-		t.Fatalf("PF clear not persistent: %+v", r)
-	}
 	fixture := newVerificationFixture(t)
 	d.cfg.HelperDir = fixture.cfg.HelperDir
 	d.socketVerification = fixture.dependencies
@@ -455,7 +443,7 @@ func TestPrimitiveClosedSchemas(t *testing.T) {
 				t.Errorf("crossed schemas %d/%d accepted", i, j)
 			}
 		}
-		for _, field := range []Request{{Token: "secret"}, {ConfigJSON: []byte(`{}`)}, {Stdin: "quit"}, {LogMaxLines: 1}, {Handle: strings.Repeat("a", 48)}, {Signal: "-TERM"}, {SetPGID: true}, {Service: "Wi-Fi"}, {Servers: []string{"1.1.1.1"}}, {Interface: "en0"}, {Filter: []string{"tcp"}}, {ApplePCAPNG: true}, {RunAsUser: true}, {OpenConnect: &OpenConnectStartRequest{}}, {FailClosed: &goodReq}} {
+		for _, field := range []Request{{Token: "secret"}, {ConfigJSON: []byte(`{}`)}, {Stdin: "quit"}, {LogMaxLines: 1}, {Handle: strings.Repeat("a", 48)}, {Signal: "-TERM"}, {SetPGID: true}, {Service: "Wi-Fi"}, {Servers: []string{"1.1.1.1"}}, {Interface: "en0"}, {Filter: []string{"tcp"}}, {ApplePCAPNG: true}, {RunAsUser: true}, {OpenConnect: &OpenConnectStartRequest{}}} {
 			field.Action = req.Action
 			field.ProcEnsure, field.ProcStop, field.ProcStatus, field.NetDNS, field.NetRoute, field.PFAnchor, field.BinPin = req.ProcEnsure, req.ProcStop, req.ProcStatus, req.NetDNS, req.NetRoute, req.PFAnchor, req.BinPin
 			if err := validateRequestShape(field); err == nil {
@@ -465,6 +453,7 @@ func TestPrimitiveClosedSchemas(t *testing.T) {
 	}
 	for _, req := range []Request{
 		{Action: "proc.ensure"}, {Action: "proc.stop"}, {Action: "net.dns"}, {Action: "net.route"}, {Action: "pf.anchor"},
+		{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "bogus"}},
 		{Action: "proc.ensure", ProcEnsure: &ProcEnsureRequest{Kind: "sh"}},
 		{Action: "proc.ensure", ProcEnsure: &ProcEnsureRequest{Kind: "sing-box", Slot: "invalid slot", ConfigJSON: []byte(`{}`)}},
 		{Action: "proc.ensure", ProcEnsure: &ProcEnsureRequest{Kind: "sing-box", ConfigJSON: []byte(`{}`), LogMaxLines: -1}},
@@ -474,14 +463,11 @@ func TestPrimitiveClosedSchemas(t *testing.T) {
 		{Action: "proc.ensure", ProcEnsure: &ProcEnsureRequest{Kind: "tcpdump", Interface: "lo0", Filter: []string{"tcp"}}},
 		{Action: "proc.stop", ProcStop: &ProcStopRequest{}},
 		{Action: "proc.stop", ProcStop: &ProcStopRequest{Slot: "main", Handle: strings.Repeat("a", 48)}},
+		{Action: "proc.stop", ProcStop: &ProcStopRequest{All: true, Slot: "main"}},
 		{Action: "proc.stop", ProcStop: &ProcStopRequest{Handle: strings.Repeat("A", 48)}},
 		{Action: "proc.stop", ProcStop: &ProcStopRequest{Slot: "main", Signal: "-HUP"}},
 		{Action: "proc.status", ProcStatus: &ProcStatusRequest{Slot: strings.Repeat("a", 65)}},
 		{Action: "proc.status", ProcStatus: &ProcStatusRequest{Handle: "forged"}},
-		{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "apply"}},
-		{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "clear", FailClosed: &goodReq}},
-		{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "status", FailClosed: &goodReq}},
-		{Action: "pf.anchor", PFAnchor: &PFAnchorRequest{Op: "replace"}},
 		{Action: "bin.pin", BinPin: &BinPinRequest{Op: "install"}},
 		{Action: "ping", ProcEnsure: &ProcEnsureRequest{}},
 	} {
@@ -506,7 +492,6 @@ func TestPrimitiveWireDescriptorAndUnknownFields(t *testing.T) {
 		{`{"action":"proc.ensure","proc_ensure":{"kind":"sing-box","config_json":"e30=","command":["sh"]}}`, "regular", false},
 		{`{"action":"net.route","net_route":{"op":"delete","cidr":"192.0.2.1","argv":["flush"]}}`, "", false},
 		{`{"action":"net.dns","net_dns":{"op":"resolver_cleanup","unexpected":true}}`, "", false},
-		{`{"action":"pf.anchor","pf_anchor":{"op":"status","anchor":"other"}}`, "", false},
 		{`{"action":"bin.pin","bin_pin":{"op":"status","path":"/private/data"}}`, "", false},
 		{`{"action":"proc.status","proc_status":{"handle":"forged"}}`, "", false},
 	} {
@@ -567,9 +552,6 @@ func TestLegacyClientsFallbackOnlyAfterOldDaemonRefusal(t *testing.T) {
 		{"net.dns", "dns.networksetup", func(c ServiceConfig, _ string) error { return RunNetworkSetup(c, "Wi-Fi", []string{"Empty"}) }},
 		{"net.dns", "resolver.cleanup", func(c ServiceConfig, _ string) error { return CleanupResolvers(c) }},
 		{"net.dns", "resolver.cleanup", func(c ServiceConfig, _ string) error { return RestoreIdleHostState(c) }},
-		{"pf.anchor", "failclosed.apply", func(c ServiceConfig, _ string) error { return ApplyFailClosed(c, goodReq.Interfaces, goodReq.Table) }},
-		{"pf.anchor", "failclosed.clear", func(c ServiceConfig, _ string) error { return ClearFailClosed(c) }},
-		{"pf.anchor", "failclosed.status", func(c ServiceConfig, _ string) error { _, err := FailClosedState(c); return err }},
 	}
 	for _, tc := range calls {
 		for _, refusal := range []string{"", `unsupported vpn core action "new"`, `json: unknown field "new"`, "policy refused", "disconnect"} {
@@ -610,7 +592,7 @@ func TestLegacyClientsFallbackOnlyAfterOldDaemonRefusal(t *testing.T) {
 							_ = conn.Close()
 							break
 						}
-						r := Response{OK: true, PID: 42, Handle: strings.Repeat("a", 48), FailClosed: &FailClosedStatus{}}
+						r := Response{OK: true, PID: 42, Handle: strings.Repeat("a", 48)}
 						if i == 0 && refusal != "" {
 							r = Response{Error: refusal}
 						}
@@ -662,12 +644,16 @@ func TestPrimitiveClientsRoundTrip(t *testing.T) {
 	cfg.HelperDir = fixture.cfg.HelperDir
 	d := newServiceDaemon(cfg, os.Getuid(), os.Getgid())
 	d.socketVerification = fixture.dependencies
-	d.failClosed = newTestManager(t, &fakePF{})
 	withRPCServerIdentity(t, uint32(os.Getuid()), func(*net.UnixConn) (uint32, error) { return uint32(os.Getuid()), nil })
-	oldRoute, oldResolver := runNetRouteVPNCore, resolverDirVPNCore
-	t.Cleanup(func() { runNetRouteVPNCore, resolverDirVPNCore = oldRoute, oldResolver })
+	oldRoute, oldResolver, oldInspect, oldLive, oldFC := runNetRouteVPNCore, resolverDirVPNCore, inspectHostNetVPNCore, liveProcessCheckVPNCore, legacyFailClosedStatePathVPNCore
+	t.Cleanup(func() {
+		runNetRouteVPNCore, resolverDirVPNCore, inspectHostNetVPNCore, liveProcessCheckVPNCore, legacyFailClosedStatePathVPNCore = oldRoute, oldResolver, oldInspect, oldLive, oldFC
+	})
 	runNetRouteVPNCore = func([]string) ([]byte, error) { return nil, nil }
 	resolverDirVPNCore = t.TempDir()
+	legacyFailClosedStatePathVPNCore = filepath.Join(resolvedTempDir(t), "failclosed.json")
+	liveProcessCheckVPNCore = func(string) bool { return false }
+	inspectHostNetVPNCore = func() hostNetSnapshot { return hostNetSnapshot{valid: true} }
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -692,15 +678,6 @@ func TestPrimitiveClientsRoundTrip(t *testing.T) {
 	stop, err := StopProcess(cfg, ProcStopRequest{Handle: result.Handle})
 	if err != nil || !stop.Stopped {
 		t.Fatalf("stop: %+v %v", stop, err)
-	}
-	if err := ApplyPFAnchor(cfg, goodReq.Interfaces, goodReq.Table); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := QueryPFAnchorStatus(cfg); err != nil {
-		t.Fatal(err)
-	}
-	if err := ClearPFAnchor(cfg); err != nil {
-		t.Fatal(err)
 	}
 	pins, err := QueryBinPins(cfg, true)
 	if err != nil || len(pins) != 2 || !pins[0].Verified {

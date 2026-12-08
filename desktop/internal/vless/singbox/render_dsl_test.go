@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
 	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 	"github.com/relux-works/wave-tun/desktop/internal/diag"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
@@ -43,14 +42,6 @@ func TestRenderCompilesCompositeDSLRulesToNativeSingBoxAndParity(t *testing.T) {
 			ID:     "direct-bank-cidr",
 			When:   `inCIDR("91.77.167.0/24")`,
 			Action: config.RoutingActionDirect,
-		},
-	}
-	cfg.FailClosed = &config.FailClosedConfig{
-		Rules: []failclosed.Service{
-			{
-				Name: "dsl-ai-guard",
-				When: `satisfiesAll(hasSuffix("secret-ai.example"), not(inTunnel("amnezia/us", "phantombot/us")))`,
-			},
 		},
 	}
 
@@ -121,28 +112,6 @@ func TestRenderCompilesCompositeDSLRulesToNativeSingBoxAndParity(t *testing.T) {
 		}
 	}
 
-	// 2. Render on disallowed tunnel fortinetz/tr -> dsl-ai-guard MUST block secret-ai.example
-	renderedBlocked, err := RenderWithOptions(cfg, model.Profile{
-		ID:       "fortinetz-tr",
-		UUID:     "00000000-0000-0000-0000-000000000001",
-		Host:     "203.0.113.10",
-		Port:     443,
-		Network:  "tcp",
-		Security: "tls",
-	}, RenderOptions{
-		TunnelIdent: []string{"fortinetz/tr", "fortinetz"},
-	})
-	if err != nil {
-		t.Fatalf("RenderWithOptions(fortinetz/tr): %v", err)
-	}
-	sbBlocked, err := diag.EvaluateSingBoxConfig(renderedBlocked, "mem", "secret-ai.example", nil)
-	if err != nil {
-		t.Fatalf("EvaluateSingBoxConfig(blocked): %v", err)
-	}
-	if sbBlocked.Outbound != "reject" || sbBlocked.DNSServerTag != "reject" {
-		t.Fatalf("expected secret-ai.example rejected on fortinetz/tr, got outbound=%s dns=%s", sbBlocked.Outbound, sbBlocked.DNSServerTag)
-	}
-
 	// 3. When overlay DNS is active and bypass_suffixes is empty, a direct DSL rule must still emit dns-direct server.
 	overlayCfg := config.Default()
 	overlayCfg.Routing.BypassSuffixes = nil
@@ -193,7 +162,6 @@ func TestRenderCompilesCompositeDSLRulesToNativeSingBoxAndParity(t *testing.T) {
 		dir := t.TempDir()
 		for name, data := range map[string][]byte{
 			"allowed.json": renderedAllowed,
-			"blocked.json": renderedBlocked,
 			"overlay.json": renderedOverlay,
 			"always.json":  renderedAlways,
 		} {

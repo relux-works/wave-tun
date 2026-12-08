@@ -44,10 +44,7 @@ func setupConfiguratorFixture(t *testing.T) string {
 		},
 	}
 	cfg.Current = &config.CurrentConfig{Server: "amnezia", Profile: "us"}
-	cfg.FailClosed = &config.FailClosedConfig{
-		AllowedTunnels: []string{"amnezia/us", "phantombot/us"},
-		Services:       []config.FailClosedServiceRef{{Name: "codex"}},
-	}
+	cfg.FailClosed = json.RawMessage(`{"allowed_tunnels":["amnezia/us","phantombot/us"],"services":[{"name":"codex"}]}`)
 	if _, err := config.SaveConfig(cfgPath, cfg); err != nil {
 		t.Fatalf("save fixture config: %v", err)
 	}
@@ -170,24 +167,24 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 		}
 	}
 
-	// 4. Transactional batch: catalog + rule using ref() + guard rule
+	// 4. Transactional batch: catalog + rule using ref()
 	batchJSON := `[
 		{"op":"catalog.upsert","id":"trusted-us","tunnels":["amnezia/us","phantombot/us"],"description":"Trusted US tunnels"},
 		{"op":"catalog.upsert","id":"ai-extra","when":"hasSuffix(\"secret-ai.example\")"},
-		{"op":"guards.upsert","name":"secret-ai","when":"satisfiesAll(ref(\"ai-extra\"), not(ref(\"trusted-us\")))"}
+		{"op":"rules.upsert","id":"secret-ai-block","when":"satisfiesAll(ref(\"ai-extra\"), not(ref(\"trusted-us\")))","action":"reject"}
 	]`
 	code, out, errOut = run("wave-tun", "configurator", "batch", batchJSON, "--config", cfgPath, "--no-apply", "--json")
 	if code != 0 {
 		t.Fatalf("batch failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 
-	// Verify guard rule blocks secret-ai.example on fortinetz/tr, allows on amnezia/us
+	// Verify routing rule blocks secret-ai.example on fortinetz/tr, allows on amnezia/us
 	code, out, errOut = run("wave-tun", "config", "eval", "api.secret-ai.example", "--tunnel", "fortinetz/tr", "--config", cfgPath, "--json")
-	if code != 0 || !strings.Contains(out, `"action": "reject"`) || !strings.Contains(out, `"blocked": true`) {
+	if code != 0 || !strings.Contains(out, `"action": "reject"`) {
 		t.Fatalf("expected reject on fortinetz/tr: code=%d out=%s err=%s", code, out, errOut)
 	}
 	code, out, errOut = run("wave-tun", "config", "eval", "api.secret-ai.example", "--tunnel", "amnezia/us", "--config", cfgPath, "--json")
-	if code != 0 || !strings.Contains(out, `"action": "proxy"`) || !strings.Contains(out, `"blocked": false`) {
+	if code != 0 || !strings.Contains(out, `"action": "proxy"`) {
 		t.Fatalf("expected proxy on amnezia/us: code=%d out=%s err=%s", code, out, errOut)
 	}
 
@@ -260,8 +257,8 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(loaded.RoutingRules()) != 0 {
-		t.Fatalf("expected 0 routing rules after delete, got %d", len(loaded.RoutingRules()))
+	if len(loaded.RoutingRules()) != 1 {
+		t.Fatalf("expected 1 routing rule remaining after delete, got %d", len(loaded.RoutingRules()))
 	}
 
 	// 8. Mutate with native JSON AST object & verify lossless preservation of explicit empty slices
@@ -289,30 +286,5 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 	savedRaw, _ := os.ReadFile(emptyCfgPath)
 	if !strings.Contains(string(savedRaw), `"bypass_suffixes": []`) || !strings.Contains(string(savedRaw), `"x_custom_future_field": "preserve-me"`) {
 		t.Fatalf("lossless edit dropped empty slice or unknown field:\n%s", string(savedRaw))
-	}
-	// Adding a guard when fail_closed was absent MUST preserve default codex protection!
-	code, out, errOut = run("wave-tun", "config", "guard", "upsert", "--name", "custom-ai", "--when", `hasSuffix("custom-ai.example")`, "--config", emptyCfgPath, "--no-apply", "--json")
-	if code != 0 {
-		t.Fatalf("guard upsert on absent fail_closed failed: code=%d out=%s err=%s", code, out, errOut)
-	}
-	loadedMin, err := config.Load(emptyCfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fcPol, err := loadedMin.FailClosedPolicy()
-	if err != nil {
-		t.Fatal(err)
-	}
-	foundCodex, foundCustom := false, false
-	for _, svc := range fcPol.Services {
-		if svc.Name == "codex" {
-			foundCodex = true
-		}
-		if svc.Name == "custom-ai" {
-			foundCustom = true
-		}
-	}
-	if !foundCodex || !foundCustom {
-		t.Fatalf("expected both codex (default preserved) and custom-ai in fail_closed policy, got %+v", fcPol.Services)
 	}
 }

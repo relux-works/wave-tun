@@ -11,7 +11,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
 	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
@@ -135,7 +134,6 @@ type Configuration struct {
 	Error          string
 	HelperRequired bool
 	Stack          []string
-	Policy         failclosed.Policy
 	ConfigPath     string
 	Auth           []AuthHealth
 	Catalog        map[string]*dsl.Expr
@@ -262,28 +260,6 @@ func collect(ctx context.Context, d Deps, includeCoexistence bool) (DoctorReport
 	}
 	if d.Guard != nil {
 		r.Guard = d.Guard(ctx)
-	} else {
-		r.Guard.Error = "collector unavailable"
-	}
-	r.Guard.ConfigEnabled = c.Policy.Enabled
-	r.Guard.TunnelInterface = c.Policy.TunnelInterface
-	for _, s := range c.Policy.Services {
-		r.Guard.Services = append(r.Guard.Services, s.Name)
-	}
-	for _, in := range r.Interfaces {
-		if in.Name == c.Policy.TunnelInterface {
-			r.Guard.TunnelUp = in.Up
-		}
-	}
-	r.Guard.Blocking = r.Guard.Enforcing && !r.Guard.TunnelUp
-	if c.Policy.Enabled && (!r.Guard.Enforcing || r.Guard.Error != "") {
-		check("fail-closed", "fail", "configured guard is not enforcing: "+r.Guard.Error)
-	} else {
-		status := "ok"
-		if r.Guard.Error != "" {
-			status = "warn"
-		}
-		check("fail-closed", status, fmt.Sprintf("enabled=%t enforcing=%t %s", c.Policy.Enabled, r.Guard.Enforcing, r.Guard.Error))
 	}
 	var snap ScutilDNSSnapshot
 	if d.ScutilDNS != nil {

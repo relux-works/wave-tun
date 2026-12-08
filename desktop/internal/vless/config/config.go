@@ -14,7 +14,6 @@ import (
 	"unicode"
 
 	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
-	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
@@ -80,13 +79,11 @@ type ProjectConfig struct {
 	Engine                    *EngineConfig              `json:"engine,omitempty"`
 	Singbox                   *SingboxConfig             `json:"singbox,omitempty"`
 	DNS                       DNSConfig                  `json:"dns,omitempty"`
-	Logging                   LoggingConfig              `json:"logging,omitempty"`
-	AutoReconnect             *bool                      `json:"auto_reconnect,omitempty"`
-	AutoReconnectPolicyConfig *AutoReconnectPolicyConfig `json:"auto_reconnect_policy,omitempty"`
-	// FailClosed lists services that must never leave by the direct route while
-	// the personal tunnel is down. Absent means enabled with the default list.
-	FailClosed *FailClosedConfig `json:"fail_closed,omitempty"`
-	Artifacts  ArtifactsConfig   `json:"artifacts,omitempty"`
+	Logging                   LoggingConfig   `json:"logging,omitempty"`
+	AutoReconnect             *bool           `json:"auto_reconnect,omitempty"`
+	AutoReconnectPolicyConfig json.RawMessage `json:"auto_reconnect_policy,omitempty"`
+	FailClosed                json.RawMessage `json:"fail_closed,omitempty"`
+	Artifacts                 ArtifactsConfig `json:"artifacts,omitempty"`
 
 	SubscriptionURL string        `json:"subscription_url,omitempty"`
 	SelectedProfile string        `json:"selected_profile,omitempty"`
@@ -562,36 +559,6 @@ func SetCurrent(path string, options SelectionOptions) (ProjectConfig, Effective
 	return effective, selection, resolvedPath, nil
 }
 
-func SetFailClosedEnabled(path string, enabled bool) (ProjectConfig, string, error) {
-	resolvedPath, err := ResolveLoadPath(path)
-	if err != nil {
-		return ProjectConfig{}, "", err
-	}
-	cfg, err := Load(resolvedPath)
-	if err != nil {
-		return ProjectConfig{}, "", err
-	}
-	if cfg.FailClosed == nil {
-		cfg.FailClosed = &FailClosedConfig{}
-	}
-	if len(cfg.FailClosed.Services) == 0 && len(cfg.FailClosed.Rules) == 0 {
-		cfg.FailClosed.Services = []FailClosedServiceRef{
-			{Name: "antigravity"},
-			{Name: "codex"},
-			{Name: "claude"},
-		}
-		if _, hasGoogle := cfg.FailClosed.Catalog["google"]; hasGoogle {
-			cfg.FailClosed.Services = append(cfg.FailClosed.Services, FailClosedServiceRef{Name: "google"})
-		}
-	}
-	val := enabled
-	cfg.FailClosed.Enabled = &val
-	if err := writeJSON(resolvedPath, cfg); err != nil {
-		return ProjectConfig{}, "", err
-	}
-	return cfg, resolvedPath, nil
-}
-
 func SaveConfig(path string, cfg ProjectConfig) (string, error) {
 	resolvedPath, err := ResolveLoadPath(path)
 	if err != nil {
@@ -749,9 +716,6 @@ func (c ProjectConfig) Validate() error {
 		return err
 	}
 	if err := c.validateAllScopedDNSAndProcesses(); err != nil {
-		return err
-	}
-	if err := c.validateAutoReconnectPolicy(); err != nil {
 		return err
 	}
 	effective, _, err := c.Effective(SelectionOptions{AllowMissingProfile: true})
@@ -1013,79 +977,7 @@ func (c ProjectConfig) validateFlat() error {
 	if c.LogMaxLines() < 0 {
 		return errors.New("logging.max_lines must be >= 0; set 0 to disable bounded tail logs or a positive line count such as 1000")
 	}
-	if _, err := c.FailClosedPolicy(); err != nil {
-		return err
-	}
 	return nil
-}
-
-// FailClosedConfig is the fail_closed section of the project config.
-type FailClosedConfig struct {
-	Enabled         *bool                         `json:"enabled,omitempty"`
-	TunnelInterface string                        `json:"tunnel_interface,omitempty"`
-	AllowedTunnels  []string                      `json:"allowed_tunnels,omitempty"`
-	Catalog         map[string]failclosed.Service `json:"catalog,omitempty"`
-	Rules           []failclosed.Service          `json:"rules,omitempty"`
-	Services        []FailClosedServiceRef        `json:"services,omitempty"`
-}
-
-// FailClosedServiceRef is a catalog service name ("codex") or a full service object.
-type FailClosedServiceRef struct {
-	Name    string
-	Service *failclosed.Service
-}
-
-func (r *FailClosedServiceRef) UnmarshalJSON(data []byte) error {
-	var name string
-	if err := json.Unmarshal(data, &name); err == nil {
-		r.Name, r.Service = name, nil
-		return nil
-	}
-	var svc failclosed.Service
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&svc); err != nil {
-		return fmt.Errorf("fail_closed.services entry must be a catalog name or an object with name, domains and cidrs: %w", err)
-	}
-	r.Name, r.Service = svc.Name, &svc
-	return nil
-}
-
-func (r FailClosedServiceRef) MarshalJSON() ([]byte, error) {
-	if r.Service != nil {
-		return json.Marshal(r.Service)
-	}
-	return json.Marshal(r.Name)
-}
-
-// FailClosedPolicy resolves the fail_closed section. A missing section or a
-// missing services list yields the default list; the tunnel interface
-// defaults to network.tun.interface_name.
-func (c ProjectConfig) FailClosedPolicy() (failclosed.Policy, error) {
-	var (
-		enabled        *bool
-		iface          string
-		allowedTunnels []string
-		customCatalog  map[string]failclosed.Service
-		entries        []failclosed.Entry
-	)
-	if fc := c.FailClosed; fc != nil {
-		enabled, iface, allowedTunnels, customCatalog = fc.Enabled, fc.TunnelInterface, fc.AllowedTunnels, fc.Catalog
-		if fc.Services != nil || len(fc.Rules) > 0 {
-			entries = make([]failclosed.Entry, 0, len(fc.Services)+len(fc.Rules))
-			for _, ref := range fc.Services {
-				entries = append(entries, failclosed.Entry{Name: ref.Name, Service: ref.Service})
-			}
-			for i := range fc.Rules {
-				svc := fc.Rules[i]
-				entries = append(entries, failclosed.Entry{Name: svc.Name, Service: &svc})
-			}
-		}
-	}
-	if strings.TrimSpace(iface) == "" {
-		iface = c.TunInterfaceName()
-	}
-	return failclosed.ResolveWithConfig(enabled, iface, allowedTunnels, customCatalog, entries)
 }
 
 func (c ProjectConfig) Effective(options SelectionOptions) (ProjectConfig, EffectiveSelection, error) {
@@ -1137,11 +1029,6 @@ func (c ProjectConfig) Effective(options SelectionOptions) (ProjectConfig, Effec
 	effective.Engine = mergeEngineConfig(c.Engine, serverCfg.Engine)
 	effective.Singbox = mergeSingboxConfig(c.Singbox, serverCfg.Singbox)
 	effective.DNS = mergeDNSConfig(c.DNS, serverCfg.DNS)
-	effective.AutoReconnect = cloneBoolPtr(c.AutoReconnect)
-	effective.AutoReconnectPolicyConfig = cloneAutoReconnectPolicyConfig(c.AutoReconnectPolicyConfig)
-	if serverCfg.AutoReconnect != nil {
-		effective.AutoReconnect = cloneBoolPtr(serverCfg.AutoReconnect)
-	}
 	if (serverCfg.Engine != nil && normalizeEngineType(serverCfg.Engine.Type) == EngineOpenConnect) || strings.EqualFold(serverCfg.Source.Mode, SourceModeOpenConnect) {
 		effective.Engine = &EngineConfig{Type: EngineOpenConnect}
 		effective.Source = serverCfg.Source
@@ -1171,9 +1058,6 @@ func (c ProjectConfig) Effective(options SelectionOptions) (ProjectConfig, Effec
 		effective.Engine = mergeEngineConfig(effective.Engine, profileCfg.Engine)
 		effective.Singbox = mergeSingboxConfig(effective.Singbox, profileCfg.Singbox)
 		effective.DNS = mergeDNSConfig(effective.DNS, profileCfg.DNS)
-		if profileCfg.AutoReconnect != nil {
-			effective.AutoReconnect = cloneBoolPtr(profileCfg.AutoReconnect)
-		}
 		selector = firstNonEmpty(options.Selector, profileCfg.Selector, profileCfg.ProfileSelector, c.legacyDefaultProfileSelector())
 		transport = firstNonEmpty(options.Transport, profileCfg.profileTransport(), c.legacyDefaultProfileTransport())
 		match = cloneProfileMatch(profileCfg.Match)

@@ -62,9 +62,6 @@ type MemberState struct {
 	Error          string
 	AppliedRouting *RoutingFragment `json:",omitempty"`
 	AppliedDNS     *DNSFragment     `json:",omitempty"`
-	FailoverFrom   string           `json:",omitempty"`
-	FailoverReason string           `json:",omitempty"`
-	FailoverAt     time.Time        `json:",omitempty"`
 	Tracked        bool             `json:"-"`
 }
 type TunnelProvider interface {

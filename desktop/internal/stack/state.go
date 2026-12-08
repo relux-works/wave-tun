@@ -17,6 +17,8 @@ type ActiveStackState struct {
 	UpdatedAt time.Time
 }
 
+var stackLockTimeout = 5 * time.Second
+
 // lockState holds the same stable inode across atomic state-file renames. The
 // lock spans inspection, effects and publication, including across processes.
 func lockState(ctx context.Context, path string) (func(), error) {
@@ -30,6 +32,8 @@ func lockState(ctx context.Context, path string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
+	lockCtx, cancel := context.WithTimeout(ctx, stackLockTimeout)
+	defer cancel()
 	for {
 		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
@@ -40,9 +44,12 @@ func lockState(ctx context.Context, path string) (func(), error) {
 			return nil, err
 		}
 		select {
-		case <-ctx.Done():
+		case <-lockCtx.Done():
 			_ = f.Close()
-			return nil, ctx.Err()
+			if errors.Is(lockCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				return nil, fmt.Errorf("timed out waiting %s for %s.lock", stackLockTimeout, filepath.Base(path))
+			}
+			return nil, lockCtx.Err()
 		case <-time.After(20 * time.Millisecond):
 		}
 	}

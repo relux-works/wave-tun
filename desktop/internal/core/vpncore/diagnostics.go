@@ -145,7 +145,7 @@ func safeRequestAction(action string) string {
 		return strings.TrimSpace(action)
 	}
 	switch strings.TrimSpace(action) {
-	case "ping", "maintenance.drain", "maintenance.undrain", "maintenance.renew", "singbox.start", "openconnect.start", "dns.scutil", "dns.networksetup", "resolver.cleanup", "tcpdump.start", "signal", "failclosed.apply", "failclosed.clear", "failclosed.status", "pending", "other":
+	case "ping", "maintenance.drain", "maintenance.undrain", "maintenance.renew", "singbox.start", "openconnect.start", "dns.scutil", "dns.networksetup", "resolver.cleanup", "tcpdump.start", "signal", "pending", "other":
 		return strings.TrimSpace(action)
 	default:
 		return "other"

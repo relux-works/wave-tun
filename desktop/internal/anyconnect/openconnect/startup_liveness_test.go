@@ -29,12 +29,11 @@ func withFailedStartIdentitySeams(t *testing.T) {
 
 func withStopCleanupSeams(t *testing.T) *int {
 	t.Helper()
-	previousSnapshot, previousCleanup := appendPreStopSnapshotOpenConnect, waitForSessionCleanupOpenConnect
-	appendPreStopSnapshotOpenConnect = func(string, CurrentSession) error { return nil }
+	previousCleanup := waitForSessionCleanupOpenConnect
 	calls := 0
 	waitForSessionCleanupOpenConnect = func(string, CurrentSession, time.Duration) error { calls++; return nil }
 	t.Cleanup(func() {
-		appendPreStopSnapshotOpenConnect, waitForSessionCleanupOpenConnect = previousSnapshot, previousCleanup
+		waitForSessionCleanupOpenConnect = previousCleanup
 	})
 	return &calls
 }

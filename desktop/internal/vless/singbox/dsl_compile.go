@@ -31,27 +31,11 @@ type DSLCompileBundle struct {
 	Preview              []DSLPreviewRule
 }
 
-// CompileConfigDSL resolves and compiles all fail_closed `when` rules and
-// routing.rules into native sing-box logical/atomic DNS and route rules.
+// CompileConfigDSL resolves and compiles routing.rules into native sing-box DNS and route rules.
 func CompileConfigDSL(cfg config.ProjectConfig, activeIdents []string, includeDNS bool) (DSLCompileBundle, error) {
 	var bundle DSLCompileBundle
 	rules := cfg.RoutingRules()
-	hasGuardWhen := false
-	if cfg.FailClosed != nil {
-		fcPolicy, fcErr := cfg.FailClosedPolicy()
-		if fcErr != nil {
-			return DSLCompileBundle{}, fcErr
-		}
-		if fcPolicy.Enabled {
-			for _, svc := range fcPolicy.Services {
-				if strings.TrimSpace(svc.When) != "" {
-					hasGuardWhen = true
-					break
-				}
-			}
-		}
-	}
-	if len(rules) == 0 && !hasGuardWhen {
+	if len(rules) == 0 {
 		return bundle, nil
 	}
 
@@ -61,85 +45,6 @@ func CompileConfigDSL(cfg config.ProjectConfig, activeIdents []string, includeDN
 	}
 	compileOpts := dsl.CompileOptions{ActiveTunnels: activeIdents}
 
-	// 1. Compile fail_closed services carrying a `when` DSL predicate.
-	if hasGuardWhen {
-		fcPolicy, fcErr := cfg.FailClosedPolicy()
-		if fcErr != nil {
-			return DSLCompileBundle{}, fcErr
-		}
-		for _, svc := range fcPolicy.Services {
-			if strings.TrimSpace(svc.When) == "" {
-				continue
-			}
-			parsed, perr := dsl.Parse(svc.When)
-			if perr != nil {
-				return DSLCompileBundle{}, dsl.WithPath(perr, "fail_closed."+svc.Name+".when")
-			}
-			resolved, rerr := dsl.Resolve(parsed, resolvedCatalog)
-			if rerr != nil {
-				return DSLCompileBundle{}, dsl.WithPath(rerr, "fail_closed."+svc.Name+".when")
-			}
-			isBlock := false
-			isProxyExc := false
-			if len(svc.AllowedTunnels) > 0 {
-				if len(activeIdents) > 0 && !svc.AllowsTunnel(activeIdents...) {
-					isBlock = true
-				} else {
-					isProxyExc = true
-				}
-			} else {
-				// Pure `when` guard rule (e.g. embeds not(inTunnel(...))): reject when matched.
-				isBlock = true
-			}
-
-			action := config.RoutingActionReject
-			if isProxyExc {
-				action = config.RoutingActionProxy
-			}
-			prev := DSLPreviewRule{
-				ID:      svc.Name,
-				Kind:    "fail_closed",
-				Action:  action,
-				When:    svc.When,
-				Enabled: true,
-			}
-
-			routeCompiled, cerr := dsl.CompileSingBoxRoute(resolved, compileOpts)
-			if cerr != nil {
-				return DSLCompileBundle{}, dsl.WithPath(cerr, "fail_closed."+svc.Name+".when")
-			}
-			if !routeCompiled.NeverMatch {
-				ruleMap := attachRouteAction(routeCompiled, action, outboundForAction(action, ""))
-				prev.RouteRule = ruleMap
-				if isBlock {
-					bundle.GuardBlockRouteRules = append(bundle.GuardBlockRouteRules, ruleMap)
-				} else if isProxyExc {
-					bundle.GuardProxyRouteRules = append(bundle.GuardProxyRouteRules, ruleMap)
-				}
-			} else {
-				prev.Skipped = "folded_false_for_active_tunnel"
-			}
-
-			if includeDNS {
-				dnsCompiled, derr := dsl.CompileSingBoxDNS(resolved, compileOpts)
-				if derr != nil {
-					return DSLCompileBundle{}, dsl.WithPath(derr, "fail_closed."+svc.Name+".when")
-				}
-				if !dnsCompiled.NeverMatch {
-					dnsMap := attachDNSAction(dnsCompiled, action, dnsServerForAction(action, ""))
-					prev.DNSRule = dnsMap
-					if isBlock {
-						bundle.GuardBlockDNSRules = append(bundle.GuardBlockDNSRules, dnsMap)
-					} else if isProxyExc {
-						bundle.GuardProxyDNSRules = append(bundle.GuardProxyDNSRules, dnsMap)
-					}
-				}
-			}
-			bundle.Preview = append(bundle.Preview, prev)
-		}
-	}
-
-	// 2. Compile routing.rules in configured order.
 	for _, r := range rules {
 		action := r.NormalizedAction()
 		prev := DSLPreviewRule{

@@ -1268,7 +1268,7 @@ func evaluateDNSHandoffAndCriticalHosts(h *CoexistenceHealth, snap CoexistenceSn
 				Code:        FindingDNSHandoffDrift,
 				Severity:    "fail",
 				Detail:      fmt.Sprintf("Active TUN DNS handoff on %s drifted (expected [%s], actual [%s])", serviceLabel, strings.Join(expected, ","), actualLabel),
-				Remediation: "Re-apply DNS handoff via 'wave-tun up <egress>' or enable per-tunnel auto_reconnect so WaveTun watchdog self-heals macOS DNS drift automatically.",
+				Remediation: "Run 'wave-tun cleanup' then restart the tunnel to restore clean macOS DNS handoff.",
 			})
 		}
 	}
@@ -1308,6 +1308,6 @@ func evaluateDNSHandoffAndCriticalHosts(h *CoexistenceHealth, snap CoexistenceSn
 		Code:        FindingDNSResolverWedged,
 		Severity:    "fail",
 		Detail:      detail,
-		Remediation: "Flush/cycle macOS DNS (dscacheutil -flushcache && sudo killall -HUP mDNSResponder, or bounce Wi-Fi DNS handoff) or enable per-tunnel auto_reconnect so WaveTun watchdog runs non-disruptive DNS self-heal automatically.",
+		Remediation: "Run 'wave-tun cleanup' or flush macOS DNS cache (dscacheutil -flushcache && sudo killall -HUP mDNSResponder).",
 	})
 }

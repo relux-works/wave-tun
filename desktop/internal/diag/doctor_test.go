@@ -10,7 +10,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/singbox"
@@ -186,7 +185,7 @@ func healthyDeps() Deps {
 	return Deps{
 		Now: func() time.Time { return time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC) },
 		Configuration: func(context.Context) Configuration {
-			return Configuration{Present: true, HelperRequired: true, Policy: failclosed.Policy{Enabled: true, TunnelInterface: "utun233", Services: []failclosed.Service{{Name: "service", Domains: []string{"corp-a.ru"}}}}, ConfigPath: "fallback.json"}
+			return Configuration{Present: true, HelperRequired: true, ConfigPath: "fallback.json"}
 		},
 		VPNCore: func(context.Context) VPNCoreHealth { return VPNCoreHealth{Reachable: true, DaemonPID: 42} },
 		Interfaces: func(context.Context) ([]TUNInterfaceInfo, error) {
@@ -212,7 +211,6 @@ func TestDoctorVerdicts(t *testing.T) {
 		{"unreachable", func(d *Deps) {
 			d.VPNCore = func(context.Context) VPNCoreHealth { return VPNCoreHealth{Error: "unreachable"} }
 		}, false},
-		{"guard-not-enforcing", func(d *Deps) { d.Guard = func(context.Context) GuardHealth { return GuardHealth{HelperEnabled: true} } }, false},
 		{"stale-session", func(d *Deps) {
 			d.Sessions = func(context.Context) ([]SessionHealth, error) {
 				return []SessionHealth{{Name: "stale", State: "stale"}}, nil
@@ -259,7 +257,7 @@ func TestDoctorVerdicts(t *testing.T) {
 			if r.Timestamp != "2026-11-28T12:00:00Z" || len(r.DNS.ScopedResolvers) != 2 {
 				t.Fatalf("collectors lost: %+v", r)
 			}
-			if tc.name == "healthy" && (r.Interfaces[0].Role != "wave-tun" || !r.Guard.TunnelUp) {
+			if tc.name == "healthy" && r.Interfaces[0].Role != "wave-tun" {
 				t.Fatalf("interface attribution: %+v", r)
 			}
 		})

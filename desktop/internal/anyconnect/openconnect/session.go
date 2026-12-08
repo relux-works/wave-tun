@@ -2,7 +2,6 @@ package openconnect
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -37,14 +36,8 @@ var orphanedPACBackupPresentOpenConnect = orphanedPACBackupPresent
 var orphanCleanupNetworksetupOpenConnect = defaultNetworksetup
 var resolverDirOpenConnect = "/etc/resolver"
 var detectStateOpenConnect = DetectState
-var getConnectionInfoOpenConnect = GetConnectionInfo
-var currentRuntimeOpenConnect = CurrentRuntime
-var currentRoutesOpenConnect = CurrentRoutes
-var appendPreStopSnapshotOpenConnect = appendPreStopSnapshot
 var waitForSessionCleanupOpenConnect = waitForSessionCleanup
 var acquireStopCleanupLockOpenConnect = acquireOpenConnectStopCleanupLock
-var preStopCommandTimeoutOpenConnect = 5 * time.Second
-var newPreStopCommandOpenConnect = exec.Command
 var errOpenConnectStartupInProgress = errors.New("another openconnect startup is already in progress for this cache")
 
 type CurrentSession struct {
@@ -85,17 +78,6 @@ type OverlayDNS struct {
 	Nameservers   []string
 	RouteExcludes []string
 	Interface     string
-}
-
-type stopSnapshot struct {
-	VPNBinary  string
-	CiscoState State
-	CiscoError error
-	Info       *ConnectionInfo
-	Runtime    *RuntimeStatus
-	Routes     []string
-	ScutilDNS  string
-	RouteTable string
 }
 
 type connectConvergenceExpectations struct {
@@ -670,8 +652,6 @@ func stopOpenConnect(cacheDir string, timeout time.Duration) (CurrentSession, st
 		return current, "stale", nil
 	}
 
-	_ = appendPreStopSnapshotOpenConnect(cacheDir, current)
-
 	privilegedMode := current.PrivilegedMode
 	if privilegedMode == "" {
 		privilegedMode = PrivilegedModeAuto
@@ -680,24 +660,21 @@ func stopOpenConnect(cacheDir string, timeout time.Duration) (CurrentSession, st
 		return CurrentSession{}, "", fmt.Errorf("failed to stop openconnect pid %d: %w", current.PID, err)
 	}
 
+	grace := timeout
+	if grace <= 0 || grace > 3*time.Second {
+		grace = 3 * time.Second
+	}
 	termSent := false
 	killSent := false
-	termDeadline := time.Now().Add(timeout / 3)
-	if timeout < 3*time.Second {
-		termDeadline = time.Now().Add(timeout / 2)
-	}
-	killDeadline := time.Now().Add((timeout * 2) / 3)
-	if timeout < 3*time.Second {
-		killDeadline = time.Now().Add((timeout * 3) / 4)
-	}
-	deadline := time.Now().Add(timeout)
+	termDeadline := time.Now().Add(grace / 2)
+	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		alive, _, err := SessionAlive(current)
 		if err != nil {
 			return CurrentSession{}, "", err
 		}
 		if !alive {
-			if err := waitForSessionCleanupOpenConnect(cacheDir, current, time.Until(deadline)); err != nil {
+			if err := waitForSessionCleanupOpenConnect(cacheDir, current, 2*time.Second); err != nil {
 				return CurrentSession{}, "", err
 			}
 			if current.ID != "" {
@@ -708,26 +685,20 @@ func stopOpenConnect(cacheDir string, timeout time.Duration) (CurrentSession, st
 			}
 			return current, "stopped_untracked", nil
 		}
-		now := time.Now()
-		if !termSent && now.After(termDeadline) {
+		if !termSent && time.Now().After(termDeadline) {
 			if err := signalCurrentOpenConnectSession(current, "-TERM", privilegedMode); err != nil {
 				return CurrentSession{}, "", err
 			}
 			termSent = true
 		}
-		if !killSent && now.After(killDeadline) {
-			if err := signalCurrentOpenConnectSession(current, "-KILL", privilegedMode); err != nil {
-				return CurrentSession{}, "", err
-			}
-			killSent = true
-		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
 	}
 
 	if !killSent {
 		if err := signalCurrentOpenConnectSession(current, "-KILL", privilegedMode); err != nil {
 			return CurrentSession{}, "", err
 		}
+		killSent = true
 	}
 	finalDeadline := time.Now().Add(1500 * time.Millisecond)
 	for time.Now().Before(finalDeadline) {
@@ -736,8 +707,14 @@ func stopOpenConnect(cacheDir string, timeout time.Duration) (CurrentSession, st
 			return CurrentSession{}, "", err
 		}
 		if !alive {
-			if err := waitForSessionCleanupOpenConnect(cacheDir, current, time.Until(finalDeadline)); err != nil {
-				return CurrentSession{}, "", err
+			_ = waitForSessionCleanupOpenConnect(cacheDir, current, time.Until(finalDeadline))
+			if _, cerr := cleanupOrphanedResolverStateOpenConnect(cacheDir); cerr != nil {
+				return CurrentSession{}, "", cerr
+			}
+			if helperAvailable(DefaultPrivilegedHelperConfig()) {
+				if cerr := vpnCoreCleanupResolversOpenConnect(DefaultPrivilegedHelperConfig()); cerr != nil {
+					return CurrentSession{}, "", cerr
+				}
 			}
 			if current.ID != "" {
 				if err := ClearCurrent(cacheDir); err != nil {
@@ -874,130 +851,6 @@ func waitForStableStart(current CurrentSession, timeout time.Duration) (int, err
 			return current.PID, nil
 		}
 		time.Sleep(150 * time.Millisecond)
-	}
-}
-
-func appendPreStopSnapshot(cacheDir string, current CurrentSession) error {
-	if strings.TrimSpace(current.LogPath) == "" {
-		return nil
-	}
-	file, err := os.OpenFile(current.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	writePreStopSnapshot(file, current, collectPreStopSnapshot())
-	return nil
-}
-
-func collectPreStopSnapshot() stopSnapshot {
-	snapshot := stopSnapshot{}
-	if state, vpnBinary, err := detectStateOpenConnect(); err == nil {
-		snapshot.CiscoState = state
-		snapshot.VPNBinary = vpnBinary
-		if info, _, err := getConnectionInfoOpenConnect(); err == nil {
-			snapshot.Info = info
-		}
-	} else {
-		snapshot.CiscoError = err
-	}
-	if runtime, err := currentRuntimeOpenConnect(); err == nil {
-		snapshot.Runtime = runtime
-	}
-	if routes, err := currentRoutesOpenConnect(); err == nil {
-		snapshot.Routes = routes
-	}
-	snapshot.ScutilDNS = commandCombinedOutput("scutil", "--dns")
-	snapshot.RouteTable = commandCombinedOutput("netstat", "-rn", "-f", "inet")
-	return snapshot
-}
-
-func writePreStopSnapshot(w io.Writer, current CurrentSession, snapshot stopSnapshot) {
-	_, _ = fmt.Fprintf(w, "=== pre-stop snapshot ===\n")
-	_, _ = fmt.Fprintf(w, "captured_at: %s\n", time.Now().UTC().Format(time.RFC3339))
-	if current.ID != "" {
-		_, _ = fmt.Fprintf(w, "pre_stop_session_id: %s\n", current.ID)
-	}
-	if current.Mode != "" {
-		_, _ = fmt.Fprintf(w, "pre_stop_session_mode: %s\n", current.Mode)
-	}
-	if current.Server != "" {
-		_, _ = fmt.Fprintf(w, "pre_stop_session_server: %s\n", current.Server)
-	}
-	if current.Interface != "" {
-		_, _ = fmt.Fprintf(w, "pre_stop_session_interface: %s\n", current.Interface)
-	}
-	if snapshot.VPNBinary != "" {
-		_, _ = fmt.Fprintf(w, "pre_stop_vpn_binary: %s\n", snapshot.VPNBinary)
-	}
-	if snapshot.CiscoState != "" {
-		_, _ = fmt.Fprintf(w, "pre_stop_cisco_state: %s\n", snapshot.CiscoState)
-	}
-	if snapshot.CiscoError != nil {
-		reason := strings.NewReplacer("\r", " ", "\n", " ").Replace(snapshot.CiscoError.Error())
-		_, _ = fmt.Fprintf(w, "pre_stop_cisco_error: %s\n", reason)
-	}
-	if snapshot.Info != nil {
-		if snapshot.Info.State != "" {
-			_, _ = fmt.Fprintf(w, "pre_stop_state: %s\n", snapshot.Info.State)
-		}
-		if snapshot.Info.ServerAddr != "" {
-			_, _ = fmt.Fprintf(w, "pre_stop_server_addr: %s\n", snapshot.Info.ServerAddr)
-		}
-		if snapshot.Info.ClientAddr != "" {
-			_, _ = fmt.Fprintf(w, "pre_stop_client_addr: %s\n", snapshot.Info.ClientAddr)
-		}
-		if snapshot.Info.TunnelMode != "" {
-			_, _ = fmt.Fprintf(w, "pre_stop_tunnel_mode: %s\n", snapshot.Info.TunnelMode)
-		}
-		if snapshot.Info.Duration != "" {
-			_, _ = fmt.Fprintf(w, "pre_stop_duration: %s\n", snapshot.Info.Duration)
-		}
-	}
-	if snapshot.Runtime != nil {
-		_, _ = fmt.Fprintf(w, "pre_stop_openconnect_pid: %d\n", snapshot.Runtime.PID)
-		if snapshot.Runtime.Interface != "" {
-			_, _ = fmt.Fprintf(w, "pre_stop_openconnect_interface: %s\n", snapshot.Runtime.Interface)
-		}
-		if snapshot.Runtime.Uptime != "" {
-			_, _ = fmt.Fprintf(w, "pre_stop_openconnect_uptime: %s\n", snapshot.Runtime.Uptime)
-		}
-	}
-	if len(snapshot.Routes) > 0 {
-		_, _ = fmt.Fprintf(w, "pre_stop_live_routes: %s\n", strings.Join(snapshot.Routes, ", "))
-	}
-	if snapshot.ScutilDNS != "" {
-		_, _ = fmt.Fprintf(w, "pre_stop_scutil_dns_begin\n%s\npre_stop_scutil_dns_end\n", snapshot.ScutilDNS)
-	}
-	if snapshot.RouteTable != "" {
-		_, _ = fmt.Fprintf(w, "pre_stop_route_table_begin\n%s\npre_stop_route_table_end\n", snapshot.RouteTable)
-	}
-	_, _ = fmt.Fprintf(w, "=== end pre-stop snapshot ===\n")
-}
-
-func commandCombinedOutput(name string, args ...string) string {
-	timeout := preStopCommandTimeoutOpenConnect
-	cmd := newPreStopCommandOpenConnect(name, args...)
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Start(); err != nil {
-		return ""
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		// Send no signal: Go's Darwin process kill is not reuse-safe. These
-		// commands are read-only, so letting them finish is harmless. Wait
-		// keeps reaping responsibility; never read its output after timeout.
-		return fmt.Sprintf("%s: timed out after %s", name, timeout)
-	case err := <-done:
-		if err != nil && out.Len() == 0 {
-			return ""
-		}
-		return strings.TrimSpace(out.String())
 	}
 }
 

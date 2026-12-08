@@ -625,7 +625,7 @@ func TestMonitorHandshakesLogsTransitionsWithoutSecretLeak(t *testing.T) {
 			mu.Lock()
 			logs = append(logs, line)
 			mu.Unlock()
-		})
+		}, nil, nil)
 	}()
 	// LIFO cleanup: stop and join goroutine BEFORE restoring package globals.
 	t.Cleanup(func() {
@@ -737,7 +737,7 @@ func TestMonitorHandshakesIdleWithoutKeepaliveDoesNotFalseAlarm(t *testing.T) {
 			mu.Lock()
 			logs = append(logs, line)
 			mu.Unlock()
-		})
+		}, nil, nil)
 	}()
 	t.Cleanup(func() {
 		cancel()

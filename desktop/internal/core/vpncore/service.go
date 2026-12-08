@@ -22,8 +22,6 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
 )
 
 const (
@@ -141,49 +139,30 @@ func isNoSuchFile(err error, output []byte) bool {
 	return errors.Is(err, os.ErrNotExist) || strings.Contains(text, "no such file")
 }
 
-// uninstallFailClosed removes the fail-closed anchor, releases the helper's pf
-// token and deletes its state. pf tokens outlive the daemon process, so the
-// token recorded in the state must be released here. When no state exists the
-// feature was never used and a failed flush of the absent anchor is ignored.
+// uninstallFailClosed removes any legacy fail-closed PF anchor, releases its pf
+// token and deletes its state file during service uninstall.
 func uninstallFailClosed() error {
-	stateRaw, stateErr := runPrivilegedCommandVPNCore("cat", failClosedStatePathVPNCore)
+	stateRaw, stateErr := runPrivilegedCommandVPNCore("cat", legacyFailClosedStatePathVPNCore)
 	if stateErr != nil {
 		if !isNoSuchFile(stateErr, stateRaw) {
-			// A read failure is not absence: the state may hold a token. Keep
-			// the anchor and the state and report.
-			return fmt.Errorf("cannot read the fail-closed state (anchor and state kept): %w", stateErr)
+			return fmt.Errorf("cannot read legacy fail-closed state: %w", stateErr)
 		}
-		// Confirmed absent: the feature was never used; flushing the absent
-		// anchor is harmless and its failure is moot.
-		_, _ = runPrivilegedCommandVPNCore("/sbin/pfctl", "-a", failclosed.AnchorName, "-F", "all")
+		_, _ = runPrivilegedCommandVPNCore("/sbin/pfctl", "-a", legacyFailClosedAnchorVPNCore, "-F", "all")
 		return nil
 	}
-	if len(bytes.TrimSpace(stateRaw)) == 0 {
-		_, _ = runPrivilegedCommandVPNCore("/sbin/pfctl", "-a", failclosed.AnchorName, "-F", "all")
-		return nil
-	}
-	_, flushErr := runPrivilegedCommandVPNCore("/sbin/pfctl", "-a", failclosed.AnchorName, "-F", "all")
+	_, flushErr := runPrivilegedCommandVPNCore("/sbin/pfctl", "-a", legacyFailClosedAnchorVPNCore, "-F", "all")
 	var errs []error
 	if flushErr != nil {
-		errs = append(errs, fmt.Errorf("flush fail-closed anchor: %w", flushErr))
+		errs = append(errs, fmt.Errorf("flush legacy fail-closed anchor: %w", flushErr))
 	}
-	var st failClosedState
-	token := ""
-	if err := json.Unmarshal(stateRaw, &st); err == nil {
-		token = st.Token
-	} else if m := rawTokenRE.FindSubmatch(stateRaw); m != nil {
-		token = string(m[1])
-	} else {
-		errs = append(errs, fmt.Errorf("fail-closed state is unreadable, so its pf token is unknown; state kept for inspection: %w", err))
-	}
-	if token != "" {
-		if _, err := runPrivilegedCommandVPNCore("/sbin/pfctl", "-X", token); err != nil {
-			errs = append(errs, fmt.Errorf("release fail-closed pf token: %w", err))
+	if m := legacyPFTokenRE.FindSubmatch(stateRaw); m != nil {
+		if _, err := runPrivilegedCommandVPNCore("/sbin/pfctl", "-X", string(m[1])); err != nil {
+			errs = append(errs, fmt.Errorf("release legacy fail-closed pf token: %w", err))
 		}
 	}
 	if len(errs) == 0 {
-		if _, err := runPrivilegedCommandVPNCore("rm", "-f", failClosedStatePathVPNCore); err != nil {
-			errs = append(errs, fmt.Errorf("remove fail-closed state: %w", err))
+		if _, err := runPrivilegedCommandVPNCore("rm", "-f", legacyFailClosedStatePathVPNCore); err != nil {
+			errs = append(errs, fmt.Errorf("remove legacy fail-closed state: %w", err))
 		}
 	}
 	return errors.Join(errs...)
@@ -355,7 +334,6 @@ type serviceDaemon struct {
 	drainUntil   time.Time // Writes require mutation and drainStateMu; ping reads with drainStateMu.
 	drainStateMu sync.RWMutex
 	leaseFiles   maintenanceLeaseFiles
-	failClosed   *failClosedManager
 }
 
 func newServiceDaemon(cfg ServiceConfig, clientUID, clientGID int) *serviceDaemon {
@@ -367,7 +345,6 @@ func newServiceDaemon(cfg ServiceConfig, clientUID, clientGID int) *serviceDaemo
 		connections: make(chan struct{}, maxConcurrentConnections),
 		children:    newChildRegistry(),
 		leaseFiles:  productionMaintenanceLeaseFiles(),
-		failClosed:  newFailClosedManager(),
 
 		socketVerification: productionVerificationDependencies(),
 		listenUnix:         net.ListenUnix,
@@ -526,18 +503,7 @@ func (d *serviceDaemon) serve() error {
 		return errors.New("peer credential verification is not configured")
 	}
 	d.restoreMaintenanceLease()
-	// Fail-closed rules come back first so listed services are refused from the
-	// earliest moment after boot, even if early-boot networksetup calls are slow.
-	if d.failClosed != nil {
-		if err := d.failClosed.ReapplyAtStart(); err != nil {
-			fmt.Fprintf(os.Stderr, "vpn core: fail-closed re-apply at start: %v\n", err)
-		}
-		watchStop := make(chan struct{})
-		defer close(watchStop)
-		go d.failClosed.watch(failClosedWatchIntervalVPNCore, watchStop, func(format string, args ...any) {
-			fmt.Fprintf(os.Stderr, format, args...)
-		})
-	}
+	d.children.loadPersisted()
 	d.reconcileOrphanedHostStateAtStart()
 	publishedSocket, err := d.preparePublishedSocket()
 	if err != nil {
@@ -652,16 +618,10 @@ func (d *serviceDaemon) handleConn(conn *net.UnixConn, requestID uint64) {
 	case "proc.ensure":
 		result, err := d.handleProcEnsure(*dispatch.ProcEnsure, logFile)
 		responseError(&response, err)
-		if err == nil && d.failClosed != nil {
-			d.failClosed.TriggerCheck()
-		}
 		response.PID, response.Handle, response.Slot, response.Kind, response.Running, response.Path = result.PID, result.Handle, result.Slot, result.Kind, result.Running, result.Path
 	case "proc.stop":
 		result, err := d.handleProcStop(*dispatch.ProcStop)
 		responseError(&response, err)
-		if err == nil && d.failClosed != nil {
-			d.failClosed.TriggerCheck()
-		}
 		response.Path, response.Stopped = result.Path, result.Stopped
 	case "proc.status":
 		filter := ProcStatusRequest{}
@@ -672,21 +632,19 @@ func (d *serviceDaemon) handleConn(conn *net.UnixConn, requestID uint64) {
 	case "net.dns":
 		err := d.handleNetDNS(*dispatch.NetDNS)
 		responseError(&response, err)
-		if err == nil && d.failClosed != nil {
-			d.failClosed.TriggerCheck()
-		}
 	case "net.route":
 		responseError(&response, d.handleNetRoute(*dispatch.NetRoute))
 	case "pf.anchor":
 		switch dispatch.PFAnchor.Op {
 		case "apply":
-			responseError(&response, d.failClosed.Apply(*dispatch.PFAnchor.FailClosed))
-		case "clear":
-			responseError(&response, d.failClosed.Clear())
-		case "status":
-			status, err := d.failClosed.Status()
+			st, err := d.applyFailClosed(dispatch.PFAnchor.Interfaces, dispatch.PFAnchor.Entries)
 			responseError(&response, err)
-			response.FailClosed = &status
+			response.FailClosed = &st
+		case "clear":
+			responseError(&response, d.clearFailClosed())
+		case "status":
+			st := d.failClosedStatus()
+			response.FailClosed = &st
 		}
 	case "bin.pin":
 		req := BinPinRequest{}
@@ -881,25 +839,12 @@ func validateRequestShape(request Request) error {
 	if request.OpenConnect != nil && request.Action != "openconnect.start" {
 		return errors.New("openconnect fields are only accepted by openconnect.start")
 	}
-	if request.FailClosed != nil && request.Action != "failclosed.apply" {
-		return fmt.Errorf("vpn core action %q contains fields outside its typed schema", request.Action)
-	}
 	onlyAction := len(request.ConfigJSON) != 0 || request.Stdin != "" || request.LogMaxLines != 0 || request.Handle != "" || request.Signal != "" || request.SetPGID || request.Service != "" || len(request.Servers) != 0 || request.Interface != "" || len(request.Filter) != 0 || request.ApplePCAPNG || request.RunAsUser
 	switch request.Action {
 	case "openconnect.start":
 		if request.OpenConnect == nil {
 			return errors.New("openconnect.start requires openconnect options")
 		}
-		unexpected = onlyAction
-	case "failclosed.apply":
-		if request.FailClosed == nil || len(request.FailClosed.Table) == 0 || len(request.FailClosed.Interfaces) == 0 {
-			return errors.New("failclosed.apply needs fail_closed interfaces and a non-empty table")
-		}
-		if len(request.FailClosed.Interfaces) > 16 || len(request.FailClosed.Table) > 4096 {
-			return errors.New("failclosed.apply fields exceed their size limits")
-		}
-		unexpected = onlyAction
-	case "failclosed.clear", "failclosed.status":
 		unexpected = onlyAction
 	case "maintenance.undrain", "maintenance.renew":
 		if !validMaintenanceToken(request.Token) {
@@ -939,8 +884,7 @@ func knownAction(action string) bool {
 		return true
 	}
 	switch action {
-	case "ping", "maintenance.drain", "maintenance.undrain", "maintenance.renew", "singbox.start", "openconnect.start", "dns.scutil", "dns.networksetup", "resolver.cleanup", "tcpdump.start", "signal",
-		"failclosed.apply", "failclosed.clear", "failclosed.status":
+	case "ping", "maintenance.drain", "maintenance.undrain", "maintenance.renew", "singbox.start", "openconnect.start", "dns.scutil", "dns.networksetup", "resolver.cleanup", "tcpdump.start", "signal":
 		return true
 	default:
 		return false
@@ -987,7 +931,11 @@ type childRecord struct {
 	startedAt  time.Time
 	kind       string
 	pid        int
+	pgid       int
 	setPGID    bool
+	comm       string
+	startTime  time.Time
+	adopted    bool
 	resultPath string
 }
 
@@ -1006,23 +954,31 @@ func (r *childRegistry) addWithSlot(pid int, setPGID bool, resultPath, slot stri
 		return "", fmt.Errorf("generate child handle: %w", err)
 	}
 	handle := hex.EncodeToString(raw[:])
-	r.mu.Lock()
 	childKind := "unknown"
 	if len(kind) != 0 {
 		childKind = kind[0]
 	}
-	r.children[handle] = childRecord{pid: pid, setPGID: setPGID, resultPath: resultPath, slot: slot, kind: childKind, startedAt: time.Now()}
+	comm, startTime, _ := processIdentityVPNCore(pid)
+	pgid := 0
+	if setPGID {
+		pgid = pid
+	}
+	r.mu.Lock()
+	r.children[handle] = childRecord{pid: pid, pgid: pgid, setPGID: setPGID, comm: comm, startTime: startTime, resultPath: resultPath, slot: slot, kind: childKind, startedAt: time.Now()}
+	r.persistLocked()
 	r.mu.Unlock()
 	return handle, nil
 }
 func (r *childRegistry) remove(handle string) {
 	r.mu.Lock()
 	delete(r.children, handle)
+	r.persistLocked()
 	r.mu.Unlock()
 }
 func (r *childRegistry) removeBeforeReap(handle string, reap func()) {
 	r.mu.Lock()
 	delete(r.children, handle)
+	r.persistLocked()
 	r.mu.Unlock()
 	reap()
 }
@@ -1039,11 +995,24 @@ func (r *childRegistry) signal(handle string, sig syscall.Signal) (string, error
 	if !ok {
 		return "", errors.New("handle was not returned by this vpn core daemon or was already consumed")
 	}
+	if child.adopted {
+		if !r.verifyAdoptedLocked(handle, child) {
+			return "", syscall.ESRCH
+		}
+	}
 	target := child.pid
 	if child.setPGID {
-		target = -child.pid
+		if child.adopted {
+			if child.pgid > 0 {
+				if pg, err := getPGIDVPNCore(child.pid); err == nil && pg == child.pgid {
+					target = -child.pgid
+				}
+			}
+		} else {
+			target = -child.pid
+		}
 	}
-	if err := syscall.Kill(target, sig); err != nil {
+	if err := signalPIDVPNCore(target, sig); err != nil {
 		return "", err
 	}
 	return child.resultPath, nil
