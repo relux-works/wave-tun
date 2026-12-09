@@ -806,3 +806,80 @@ func TestGatewayNegotiateInnerExportMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkingProxyCachePathAndReadOnlyLegacyFallback(t *testing.T) {
+	home := t.TempDir()
+	xdg := filepath.Join(t.TempDir(), "xdg-cache")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", "")
+
+	if got, want := workingProxyCachePath(), filepath.Join(home, ".cache", "wave-tun", "amnezia-working-proxy"); got != want {
+		t.Fatalf("workingProxyCachePath() without XDG = %q, want %q", got, want)
+	}
+	if got, want := legacyWorkingProxyCachePath(), filepath.Join(home, ".cache", "tun-wave", "amnezia-working-proxy"); got != want {
+		t.Fatalf("legacyWorkingProxyCachePath() without XDG = %q, want %q", got, want)
+	}
+
+	t.Setenv("XDG_CACHE_HOME", xdg)
+	canonicalPath := filepath.Join(xdg, "wave-tun", "amnezia-working-proxy")
+	legacyPath := filepath.Join(xdg, "tun-wave", "amnezia-working-proxy")
+	if got := workingProxyCachePath(); got != canonicalPath {
+		t.Fatalf("workingProxyCachePath() with XDG = %q, want %q", got, canonicalPath)
+	}
+	if got := legacyWorkingProxyCachePath(); got != legacyPath {
+		t.Fatalf("legacyWorkingProxyCachePath() with XDG = %q, want %q", got, legacyPath)
+	}
+
+	// 1. Read-only fallback loads legacy tun-wave cache when canonical is absent and writes nothing.
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, []byte("https://legacy-proxy.example.test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := &GatewayClient{}
+	if got := client.loadCachedProxy(); got != "https://legacy-proxy.example.test" {
+		t.Fatalf("loadCachedProxy() legacy fallback = %q, want https://legacy-proxy.example.test", got)
+	}
+	if _, err := os.Lstat(canonicalPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("loadCachedProxy() unexpectedly created canonical cache file: %v", err)
+	}
+
+	// 2. Saving writes ONLY canonical wave-tun cache (0700/0600) and never mutates legacy tun-wave cache.
+	client.saveCachedProxy("https://canonical-proxy.example.test")
+	info, err := os.Lstat(canonicalPath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("canonical proxy cache perm = %v err=%v, want 0600", info, err)
+	}
+	legacyBody, err := os.ReadFile(legacyPath)
+	if err != nil || strings.TrimSpace(string(legacyBody)) != "https://legacy-proxy.example.test" {
+		t.Fatalf("legacy proxy cache was mutated: %q err=%v", string(legacyBody), err)
+	}
+
+	// 3. Canonical cache takes precedence over legacy cache.
+	fresh := &GatewayClient{}
+	if got := fresh.loadCachedProxy(); got != "https://canonical-proxy.example.test" {
+		t.Fatalf("loadCachedProxy() canonical precedence = %q, want https://canonical-proxy.example.test", got)
+	}
+
+	// 4. Negative: saving when legacy dir is absent never creates tun-wave/; invalid legacy URL is rejected.
+	if err := os.RemoveAll(filepath.Join(xdg, "tun-wave")); err != nil {
+		t.Fatal(err)
+	}
+	fresh.saveCachedProxy("https://fresh-proxy.example.test")
+	if _, err := os.Lstat(filepath.Join(xdg, "tun-wave")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("saveCachedProxy() unexpectedly created legacy tun-wave dir: %v", err)
+	}
+	if err := os.Remove(canonicalPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, []byte("file:///etc/passwd"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := (&GatewayClient{}).loadCachedProxy(); got != "" {
+		t.Fatalf("invalid legacy proxy URL was accepted: %q", got)
+	}
+}

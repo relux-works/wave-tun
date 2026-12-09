@@ -837,10 +837,146 @@ func TestConcurrentStoreUse(t *testing.T) {
 }
 
 func TestDefaultFallbackKeyFilePath(t *testing.T) {
-	t.Parallel()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+
 	store := DefaultKeychainStore()
-	if !strings.HasSuffix(store.FallbackKeyFile, filepath.Join(".config", "vless-tun", "keys", "amnezia.key")) {
-		t.Fatalf("unexpected default fallback key path: %q", store.FallbackKeyFile)
+	wantDefault := filepath.Join(home, ".config", "wave-tun", "keys", "amnezia.key")
+	if store.FallbackKeyFile != wantDefault {
+		t.Fatalf("default fallback key path = %q, want %q", store.FallbackKeyFile, wantDefault)
+	}
+
+	xdg := filepath.Join(t.TempDir(), "xdg-config")
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	storeXDG := DefaultKeychainStore()
+	wantXDG := filepath.Join(xdg, "wave-tun", "keys", "amnezia.key")
+	if storeXDG.FallbackKeyFile != wantXDG {
+		t.Fatalf("XDG fallback key path = %q, want %q", storeXDG.FallbackKeyFile, wantXDG)
+	}
+}
+
+func TestFallbackKeyFileCanonicalWriteAndReadOnlyLegacyFallback(t *testing.T) {
+	home := t.TempDir()
+	xdg := filepath.Join(t.TempDir(), "xdg-config")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	lockedDelete := CommandResult{ExitCode: 36, Stderr: []byte("User interaction is not allowed.")}
+	lockedLookup := CommandResult{ExitCode: 36, Stderr: []byte("security: SecKeychainSearchCopyNext: User interaction is not allowed.")}
+
+	newDefaultFakeStore := func(results ...CommandResult) *KeychainStore {
+		_, fake := fakeStore(t, results...)
+		store := DefaultKeychainStore()
+		store.Runner = fake.run
+		return store
+	}
+
+	// 1. Writes (default and per-account) target ~/.config/wave-tun/keys/ and NEVER create vless-tun/.
+	for _, tc := range []struct {
+		account  string
+		secret   string
+		filename string
+	}{
+		{DefaultKeychainAccount, "synthetic-canonical-default-key", "amnezia.key"},
+		{"alpha/key", "synthetic-canonical-alpha-key", "alpha.key"},
+	} {
+		store := newDefaultFakeStore(lockedDelete)
+		if err := store.StoreKey(context.Background(), StoreOptions{Account: tc.account, Secret: tc.secret}); err != nil {
+			t.Fatalf("StoreKey(%s) failed: %v", tc.account, err)
+		}
+		canonicalPath := filepath.Join(xdg, "wave-tun", "keys", tc.filename)
+		dirInfo, err := os.Lstat(filepath.Dir(canonicalPath))
+		if err != nil || dirInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("canonical dir perm = %v err=%v, want 0700", dirInfo, err)
+		}
+		fileInfo, err := os.Lstat(canonicalPath)
+		if err != nil || fileInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("canonical file perm = %v err=%v, want 0600", fileInfo, err)
+		}
+		if _, err := os.Lstat(filepath.Join(xdg, "vless-tun")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("StoreKey(%s) unexpectedly created legacy vless-tun dir: %v", tc.account, err)
+		}
+	}
+
+	// 2. Read-only fallback reads legacy vless-tun/keys/<name>.key when canonical is absent without writing.
+	legacyDir := filepath.Join(xdg, "vless-tun", "keys")
+	legacyBetaPath := filepath.Join(legacyDir, "beta.key")
+	if err := writeFallbackKeyFile(legacyBetaPath, "synthetic-legacy-beta-key"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		results []CommandResult
+	}{
+		{"locked-keychain", []CommandResult{lockedLookup}},
+		{"missing-keychain", []CommandResult{missingResult(), missingResult(), missingResult()}},
+	} {
+		store := newDefaultFakeStore(tc.results...)
+		got, err := store.LookupKey(context.Background(), KeychainSpec{Account: "beta/key"})
+		if err != nil || got.Secret != "synthetic-legacy-beta-key" || !got.UsedFallback {
+			t.Fatalf("LookupKey(%s) legacy fallback = %+v err=%v", tc.name, got, err)
+		}
+		if _, err := os.Lstat(filepath.Join(xdg, "wave-tun", "keys", "beta.key")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("read-only fallback created canonical file: %v", err)
+		}
+	}
+
+	// 3. Writing beta/key writes ONLY to canonical wave-tun/keys/beta.key, leaves legacy untouched, and canonical wins on read.
+	store := newDefaultFakeStore(lockedDelete)
+	if err := store.StoreKey(context.Background(), StoreOptions{Account: "beta/key", Secret: "synthetic-canonical-beta-key"}); err != nil {
+		t.Fatalf("StoreKey(beta/key) failed: %v", err)
+	}
+	legacyRaw, err := os.ReadFile(legacyBetaPath)
+	if err != nil || strings.TrimSpace(string(legacyRaw)) != "synthetic-legacy-beta-key" {
+		t.Fatalf("legacy beta key was mutated: %q err=%v", string(legacyRaw), err)
+	}
+	store = newDefaultFakeStore(lockedLookup)
+	got, err := store.LookupKey(context.Background(), KeychainSpec{Account: "beta/key"})
+	if err != nil || got.Secret != "synthetic-canonical-beta-key" {
+		t.Fatalf("canonical key did not take precedence over legacy: got=%+v err=%v", got, err)
+	}
+
+	// 4. Negative: insecure perms or symlink on legacy file fail closed without leaking secret.
+	legacyGammaPath := filepath.Join(legacyDir, "gamma.key")
+	if err := writeFallbackKeyFile(legacyGammaPath, "synthetic-insecure-legacy-secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(legacyGammaPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store = newDefaultFakeStore(lockedLookup)
+	got, err = store.LookupKey(context.Background(), KeychainSpec{Account: "gamma/key"})
+	if !IsRefusalCode(err, CodeKeychainAccessDenied) || got.Secret != "" || strings.Contains(err.Error(), "synthetic-insecure-legacy-secret") {
+		t.Fatalf("insecure legacy key was not refused cleanly: got=%+v err=%v", got, err)
+	}
+
+	legacyDeltaPath := filepath.Join(legacyDir, "delta.key")
+	if err := os.Symlink(legacyBetaPath, legacyDeltaPath); err != nil {
+		t.Fatal(err)
+	}
+	store = newDefaultFakeStore(lockedLookup)
+	got, err = store.LookupKey(context.Background(), KeychainSpec{Account: "delta/key"})
+	if !IsRefusalCode(err, CodeKeychainAccessDenied) || got.Secret != "" {
+		t.Fatalf("symlink legacy key was not refused: got=%+v err=%v", got, err)
+	}
+
+	// 5. Negative: insecure canonical key fails closed instead of silently falling back to valid legacy key.
+	legacyEpsPath := filepath.Join(legacyDir, "epsilon.key")
+	if err := writeFallbackKeyFile(legacyEpsPath, "synthetic-valid-legacy-eps"); err != nil {
+		t.Fatal(err)
+	}
+	canonicalEpsPath := filepath.Join(xdg, "wave-tun", "keys", "epsilon.key")
+	if err := writeFallbackKeyFile(canonicalEpsPath, "synthetic-bad-canonical-eps"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(canonicalEpsPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store = newDefaultFakeStore(lockedLookup)
+	got, err = store.LookupKey(context.Background(), KeychainSpec{Account: "epsilon/key"})
+	if !IsRefusalCode(err, CodeKeychainAccessDenied) || got.Secret != "" {
+		t.Fatalf("insecure canonical key bypassed fail-closed check into legacy: got=%+v err=%v", got, err)
 	}
 }
 

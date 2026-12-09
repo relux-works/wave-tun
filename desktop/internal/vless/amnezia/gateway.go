@@ -454,20 +454,31 @@ func (c *GatewayClient) isDefaultTransport() bool {
 	return c.Endpoint == "" && c.HTTPClient == nil && c.S3PrimaryEndpoints == nil && c.S3FallbackEndpoints == nil
 }
 
-func workingProxyCachePath() string {
+func userCacheRoot() string {
+	if dir := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); dir != "" {
+		return dir
+	}
 	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
+	if err != nil || strings.TrimSpace(home) == "" {
 		return ""
 	}
-	return filepath.Join(home, ".cache", "wave-tun", "amnezia-working-proxy")
+	return filepath.Join(home, ".cache")
+}
+
+func workingProxyCachePath() string {
+	root := userCacheRoot()
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, "wave-tun", "amnezia-working-proxy")
 }
 
 func legacyWorkingProxyCachePath() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
+	root := userCacheRoot()
+	if root == "" {
 		return ""
 	}
-	return filepath.Join(home, ".cache", "tun-wave", "amnezia-working-proxy")
+	return filepath.Join(root, "tun-wave", "amnezia-working-proxy")
 }
 
 func (c *GatewayClient) loadCachedProxy() string {

@@ -55,7 +55,12 @@ func parseFailClosedSpec(raw json.RawMessage) (bool, []string, []string, error) 
 }
 func resolveFailClosedEntries(ctx context.Context, cacheDir string, hosts, cidrs []string) ([]string, error) {
 	cgnat, bench, set, cachePath, rawList := netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("198.18.0.0/15"), map[string]struct{}{}, "", append([]string(nil), cidrs...)
-	cands := []string{filepath.Join(firstNonEmptyLocal(os.Getenv("XDG_CACHE_HOME"), filepath.Join(os.Getenv("HOME"), ".cache")), "vless-tun", "failclosed-table.json")}
+	cacheRoot := firstNonEmptyLocal(os.Getenv("XDG_CACHE_HOME"), filepath.Join(os.Getenv("HOME"), ".cache"))
+	cands := []string{
+		filepath.Join(cacheRoot, "wave-tun", "failclosed-table.json"),
+		filepath.Join(cacheRoot, "tun-wave", "failclosed-table.json"),
+		filepath.Join(cacheRoot, "vless-tun", "failclosed-table.json"),
+	}
 	if dir := strings.TrimSpace(cacheDir); dir != "" {
 		cachePath, cands = filepath.Join(dir, "failclosed-cache.json"), append([]string{filepath.Join(dir, "failclosed-cache.json"), filepath.Join(dir, "failclosed-table.json")}, cands...)
 	}

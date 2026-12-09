@@ -145,3 +145,81 @@ func TestFailClosedCLIOnOffStatusAndOfflineCacheMerge(t *testing.T) {
 		t.Fatal("expected overflow error for 4097 entries")
 	}
 }
+
+func TestFailClosedCanonicalTablePrecedenceAndReadOnlyLegacyFallback(t *testing.T) {
+	oldLookup := failClosedLookupCLI
+	t.Cleanup(func() { failClosedLookupCLI = oldLookup })
+	failClosedLookupCLI = func(_ context.Context, _ string, _ string) ([]netip.Addr, error) {
+		return nil, errors.New("offline")
+	}
+
+	xdg := filepath.Join(t.TempDir(), "xdg-cache")
+	t.Setenv("XDG_CACHE_HOME", xdg)
+	writeTable := func(dirName, body string) string {
+		p := filepath.Join(xdg, dirName, "failclosed-table.json")
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// 1. Canonical wave-tun/failclosed-table.json takes precedence over tun-wave and vless-tun.
+	canonicalPath := writeTable("wave-tun", `["198.51.100.10/32"]`)
+	tunWavePath := writeTable("tun-wave", `["198.51.100.20/32"]`)
+	vlessPath := writeTable("vless-tun", `{"entries":{"198.51.100.30/32":"2026-12-09T00:00:00Z"}}`)
+	customCache := filepath.Join(t.TempDir(), "cache-out")
+
+	got, err := resolveFailClosedEntries(context.Background(), customCache, []string{"api.example.test"}, nil)
+	if err != nil {
+		t.Fatalf("resolveFailClosedEntries canonical failed: %v", err)
+	}
+	if !slices.Equal(got, []string{"198.51.100.10/32"}) {
+		t.Fatalf("canonical precedence got %v, want [198.51.100.10/32]", got)
+	}
+	if _, err := os.Stat(filepath.Join(customCache, "failclosed-cache.json")); err != nil {
+		t.Fatalf("expected cache write in cacheDir: %v", err)
+	}
+
+	// 2. When canonical is absent, falls back read-only to tun-wave before vless-tun.
+	if err := os.Remove(canonicalPath); err != nil {
+		t.Fatal(err)
+	}
+	got, err = resolveFailClosedEntries(context.Background(), "", []string{"api.example.test"}, nil)
+	if err != nil {
+		t.Fatalf("resolveFailClosedEntries tun-wave fallback failed: %v", err)
+	}
+	if !slices.Equal(got, []string{"198.51.100.20/32"}) {
+		t.Fatalf("tun-wave fallback got %v, want [198.51.100.20/32]", got)
+	}
+
+	// 3. When wave-tun and tun-wave are absent, falls back read-only to vless-tun without mutating it.
+	if err := os.Remove(tunWavePath); err != nil {
+		t.Fatal(err)
+	}
+	got, err = resolveFailClosedEntries(context.Background(), "", []string{"api.example.test"}, nil)
+	if err != nil {
+		t.Fatalf("resolveFailClosedEntries vless-tun fallback failed: %v", err)
+	}
+	if !slices.Equal(got, []string{"198.51.100.30/32"}) {
+		t.Fatalf("vless-tun fallback got %v, want [198.51.100.30/32]", got)
+	}
+	if raw, err := os.ReadFile(vlessPath); err != nil || !strings.Contains(string(raw), "198.51.100.30/32") {
+		t.Fatalf("legacy vless-tun table was unexpectedly altered: %q err=%v", string(raw), err)
+	}
+	if _, err := os.Lstat(filepath.Join(xdg, "vless-tun", "failclosed-cache.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy vless-tun dir received a cache write: %v", err)
+	}
+
+	// 4. Negative: malformed or private-only legacy table fails closed and writes nothing.
+	for _, body := range []string{`{invalid-json`, `["127.0.0.1/32","10.0.0.1/32"]`} {
+		if err := os.WriteFile(vlessPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveFailClosedEntries(context.Background(), "", []string{"api.example.test"}, nil); err == nil {
+			t.Fatalf("invalid legacy table %q was accepted", body)
+		}
+	}
+}

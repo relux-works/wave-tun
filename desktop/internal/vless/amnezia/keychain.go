@@ -79,22 +79,39 @@ type KeychainStore struct {
 	FallbackKeyFile string
 }
 
-// DefaultFallbackKeyFile returns ~/.config/vless-tun/keys/amnezia.key.
-func DefaultFallbackKeyFile() string {
+func userConfigRoot() string {
+	if dir := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); dir != "" {
+		return dir
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return ""
 	}
-	return filepath.Join(home, ".config", "vless-tun", "keys", "amnezia.key")
+	return filepath.Join(home, ".config")
 }
 
-func (s *KeychainStore) fallbackKeyFileForAccount(account string) string {
-	if s.FallbackKeyFile == "" {
+// DefaultFallbackKeyFile returns ~/.config/wave-tun/keys/amnezia.key
+// (or $XDG_CONFIG_HOME/wave-tun/keys/amnezia.key when XDG_CONFIG_HOME is set).
+func DefaultFallbackKeyFile() string {
+	root := userConfigRoot()
+	if root == "" {
 		return ""
 	}
+	return filepath.Join(root, "wave-tun", "keys", "amnezia.key")
+}
+
+func legacyFallbackKeyFile() string {
+	root := userConfigRoot()
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, "vless-tun", "keys", "amnezia.key")
+}
+
+func fallbackKeyFilename(account string) string {
 	account = strings.TrimSpace(account)
-	if account == "" || account == DefaultKeychainAccount || s.FallbackKeyFile != DefaultFallbackKeyFile() {
-		return s.FallbackKeyFile
+	if account == "" || account == DefaultKeychainAccount {
+		return "amnezia.key"
 	}
 	name := strings.TrimSuffix(account, "/key")
 	name = strings.Map(func(r rune) rune {
@@ -104,9 +121,45 @@ func (s *KeychainStore) fallbackKeyFileForAccount(account string) string {
 		return '-'
 	}, name)
 	if name == "" {
+		return "amnezia.key"
+	}
+	return name + ".key"
+}
+
+func (s *KeychainStore) fallbackKeyFileForAccount(account string) string {
+	if s.FallbackKeyFile == "" {
+		return ""
+	}
+	if s.FallbackKeyFile != DefaultFallbackKeyFile() {
 		return s.FallbackKeyFile
 	}
-	return filepath.Join(filepath.Dir(s.FallbackKeyFile), name+".key")
+	return filepath.Join(filepath.Dir(s.FallbackKeyFile), fallbackKeyFilename(account))
+}
+
+func (s *KeychainStore) legacyFallbackKeyFileForAccount(account string) string {
+	if s.FallbackKeyFile == "" || s.FallbackKeyFile != DefaultFallbackKeyFile() {
+		return ""
+	}
+	legacy := legacyFallbackKeyFile()
+	if legacy == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(legacy), fallbackKeyFilename(account))
+}
+
+func (s *KeychainStore) readFallbackKeyForAccount(account string) (string, bool, error) {
+	fbFile := s.fallbackKeyFileForAccount(account)
+	if fbFile == "" {
+		return "", false, nil
+	}
+	secret, found, err := readFallbackKeyFile(fbFile)
+	if err != nil || found {
+		return secret, found, err
+	}
+	if legacyFile := s.legacyFallbackKeyFileForAccount(account); legacyFile != "" && legacyFile != fbFile {
+		return readFallbackKeyFile(legacyFile)
+	}
+	return "", false, nil
 }
 
 func DefaultKeychainStore() *KeychainStore {
@@ -346,30 +399,22 @@ func (s *KeychainStore) lookupKey(ctx context.Context, spec KeychainSpec) (Keych
 			if i+1 < len(services) {
 				continue
 			}
-			if fbFile := s.fallbackKeyFileForAccount(spec.Account); fbFile != "" {
-				secret, found, err := readFallbackKeyFile(fbFile)
-				if err != nil {
-					return result, err
-				}
-				if found {
-					result.Secret = secret
-					result.UsedFallback = true
-					return result, validateSecret(result.Secret, false)
-				}
+			if secret, found, err := s.readFallbackKeyForAccount(spec.Account); err != nil {
+				return result, err
+			} else if found {
+				result.Secret = secret
+				result.UsedFallback = true
+				return result, validateSecret(result.Secret, false)
 			}
 			return result, NewRefusal(CodeKeyMissing, "Amnezia key is missing from Keychain")
 		}
 		if interactionNotAllowed(r) {
-			if fbFile := s.fallbackKeyFileForAccount(spec.Account); fbFile != "" {
-				secret, found, err := readFallbackKeyFile(fbFile)
-				if err != nil {
-					return result, err
-				}
-				if found {
-					result.Secret = secret
-					result.UsedFallback = true
-					return result, validateSecret(result.Secret, false)
-				}
+			if secret, found, err := s.readFallbackKeyForAccount(spec.Account); err != nil {
+				return result, err
+			} else if found {
+				result.Secret = secret
+				result.UsedFallback = true
+				return result, validateSecret(result.Secret, false)
 			}
 		}
 		if commandFailed(r) {

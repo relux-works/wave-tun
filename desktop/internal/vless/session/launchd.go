@@ -36,7 +36,7 @@ func startWithLaunchd(current CurrentSession, executable string) (int, error) {
 	}
 
 	plistData := renderLaunchdPlist(current.LaunchLabel, executable, current.ConfigPath, current.LogPath)
-	tmpFile, err := os.CreateTemp("", "vless-tun-*.plist")
+	tmpFile, err := os.CreateTemp("", "wave-tun-*.plist")
 	if err != nil {
 		return 0, fmt.Errorf("create temp plist: %w", err)
 	}
