@@ -1,8 +1,11 @@
 package singbox
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -564,8 +567,8 @@ func TestRenderXrayFrontendUsesLocalSocksAndDirectProcessRule(t *testing.T) {
 
 	route := root["route"].(map[string]any)
 	ruleSet := route["rule_set"].([]any)
-	if hasRuleSet(ruleSet, "upstream-direct") {
-		t.Fatalf("route.rule_set = %#v, want no upstream-direct for xray frontend", ruleSet)
+	if !hasRuleSet(ruleSet, "upstream-direct") {
+		t.Fatalf("route.rule_set = %#v, want upstream-direct for IP-literal xray frontend", ruleSet)
 	}
 	routeRules := route["rules"].([]any)
 	firstRule := routeRules[0].(map[string]any)
@@ -576,13 +579,17 @@ func TestRenderXrayFrontendUsesLocalSocksAndDirectProcessRule(t *testing.T) {
 	if len(processNames) != 2 || processNames[0] != "xray" || processNames[1] != "openconnect" {
 		t.Fatalf("first route process_name = %#v, want [xray openconnect]", processNames)
 	}
+	if !hasRouteRule(routeRules, "upstream-direct", "direct") {
+		t.Fatalf("route.rules = %#v, want upstream-direct direct rule for xray frontend", routeRules)
+	}
 
-	// Xray dials the upstream itself, so only the dns-direct resolver is
-	// excluded from the TUN; the upstream endpoint must not be.
+	// Xray dials the upstream outside sing-box, so IP-literal upstreams must be
+	// excluded from the TUN alongside dns-direct (defense against sing-box 1.13.15
+	// skipping process_name rules on TUN source addresses).
 	inbounds := root["inbounds"].([]any)
 	tunInbound := inbounds[0].(map[string]any)
-	if got := tunInbound["route_exclude_address"].([]any); !slices.Equal(got, []any{directDNSRouteExclude}) {
-		t.Fatalf("tun.route_exclude_address = %#v, want only %q for xray frontend", got, directDNSRouteExclude)
+	if got := tunInbound["route_exclude_address"].([]any); !slices.Equal(got, []any{"203.0.113.77/32", directDNSRouteExclude}) {
+		t.Fatalf("tun.route_exclude_address = %#v, want [203.0.113.77/32 %s] for xray frontend", got, directDNSRouteExclude)
 	}
 }
 
@@ -1342,5 +1349,163 @@ func TestRenderXrayFrontendRoutesDomainUpstreamDNSDirect(t *testing.T) {
 	}
 	if got, want := renderedDomainTarget(root, "dns", "other.example.com"), "dns-proxy"; got != want {
 		t.Fatalf("renderedDomainTarget(other.example.com) = %q, want %q", got, want)
+	}
+}
+
+func TestResolveUpstreamRouteExcludes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("domain resolves IPv4, IPv6, IPv4-mapped and deduplicates/sorts", func(t *testing.T) {
+		t.Parallel()
+		var gotHost string
+		got, err := ResolveUpstreamRouteExcludes(context.Background(), "upstream.example.", func(ctx context.Context, host string) ([]netip.Addr, error) {
+			if _, ok := ctx.Deadline(); !ok {
+				t.Error("expected bounded deadline on lookup context")
+			}
+			gotHost = host
+			return []netip.Addr{
+				netip.MustParseAddr("203.0.113.20"),
+				netip.MustParseAddr("2001:db8::10"),
+				netip.MustParseAddr("::ffff:203.0.113.10"),
+				netip.MustParseAddr("203.0.113.20"),
+				netip.MustParseAddr("127.0.0.1"),
+				netip.MustParseAddr("0.0.0.0"),
+				netip.MustParseAddr("fe80::1"),
+				netip.MustParseAddr("224.0.0.1"),
+				netip.MustParseAddr("198.18.0.5"),
+			}, nil
+		})
+		if err != nil {
+			t.Fatalf("ResolveUpstreamRouteExcludes() error = %v", err)
+		}
+		if gotHost != "upstream.example" {
+			t.Fatalf("lookup host = %q, want upstream.example", gotHost)
+		}
+		want := []string{"2001:db8::10/128", "203.0.113.10/32", "203.0.113.20/32"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("ResolveUpstreamRouteExcludes() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("IP literals bypass DNS lookup", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			host string
+			want []string
+		}{
+			{"203.0.113.77", []string{"203.0.113.77/32"}},
+			{"::ffff:203.0.113.77", []string{"203.0.113.77/32"}},
+			{"2001:db8::77", []string{"2001:db8::77/128"}},
+			{"", nil},
+		} {
+			called := false
+			got, err := ResolveUpstreamRouteExcludes(context.Background(), tc.host, func(context.Context, string) ([]netip.Addr, error) {
+				called = true
+				return nil, errors.New("unexpected lookup")
+			})
+			if err != nil || called || !slices.Equal(got, tc.want) {
+				t.Fatalf("host=%q got=%v err=%v called=%v want=%v", tc.host, got, err, called, tc.want)
+			}
+		}
+	})
+
+	t.Run("negative: failing resolver and unusable-only addresses return error", func(t *testing.T) {
+		t.Parallel()
+		sentinel := errors.New("offline dns")
+		if got, err := ResolveUpstreamRouteExcludes(context.Background(), "upstream.example", func(context.Context, string) ([]netip.Addr, error) {
+			return nil, sentinel
+		}); !errors.Is(err, sentinel) || len(got) != 0 {
+			t.Fatalf("failing lookup got=%v err=%v, want %v", got, err, sentinel)
+		}
+		if got, err := ResolveUpstreamRouteExcludes(context.Background(), "upstream.example", func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("198.18.0.9"), netip.MustParseAddr("::")}, nil
+		}); err == nil || len(got) != 0 {
+			t.Fatalf("unusable-only addresses got=%v err=%v, want error", got, err)
+		}
+	})
+
+	t.Run("caps large DNS answer sets deterministically", func(t *testing.T) {
+		t.Parallel()
+		var addrs []netip.Addr
+		for i := 1; i <= 40; i++ {
+			addrs = append(addrs, netip.MustParseAddr(fmt.Sprintf("203.0.113.%d", i)))
+		}
+		got, err := ResolveUpstreamRouteExcludes(context.Background(), "upstream.example", func(context.Context, string) ([]netip.Addr, error) {
+			return addrs, nil
+		})
+		if err != nil || len(got) != maxResolvedUpstreamExcludes {
+			t.Fatalf("capped resolve len=%d err=%v, want %d", len(got), err, maxResolvedUpstreamExcludes)
+		}
+	})
+}
+
+func TestRenderXrayFrontendDomainUpstreamExcludesResolvedIPs(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Default()
+	cfg.Engine = &config.EngineConfig{
+		Type: config.EngineXray,
+		Xray: &config.XrayEngineConfig{
+			SocksListen:  "127.0.0.1",
+			SocksPort:    21808,
+			ProcessNames: []string{"xray"},
+		},
+	}
+	profile := model.Profile{
+		ID:       "xhttp-domain",
+		UUID:     "11111111-1111-1111-1111-111111111111",
+		Host:     "upstream.example",
+		Port:     443,
+		Network:  "xhttp",
+		Security: "reality",
+	}
+
+	root := renderRoot(t, RenderXrayFrontendWithOptions, cfg, profile, RenderOptions{
+		UpstreamRouteExcludes: []string{"203.0.113.20/32", "2001:db8::10/128", "203.0.113.10/32", "203.0.113.20/32"},
+	})
+	assertDirectDNSIsLoopFree(t, root)
+
+	tun := root["inbounds"].([]any)[0].(map[string]any)
+	wantExcludes := []any{"2001:db8::10/128", "203.0.113.10/32", "203.0.113.20/32", directDNSRouteExclude}
+	if got := tun["route_exclude_address"].([]any); !slices.Equal(got, wantExcludes) {
+		t.Fatalf("tun.route_exclude_address = %#v, want %#v", got, wantExcludes)
+	}
+
+	route := root["route"].(map[string]any)
+	ruleSets := route["rule_set"].([]any)
+	if !hasRuleSet(ruleSets, "upstream-direct") {
+		t.Fatalf("route.rule_set = %#v, want upstream-direct", ruleSets)
+	}
+	var upstreamCIDRs []any
+	for _, item := range ruleSets {
+		set := item.(map[string]any)
+		if set["tag"] == "upstream-direct" {
+			upstreamCIDRs = set["rules"].([]any)[0].(map[string]any)["ip_cidr"].([]any)
+		}
+	}
+	wantCIDRs := []any{"2001:db8::10/128", "203.0.113.10/32", "203.0.113.20/32"}
+	if !slices.Equal(upstreamCIDRs, wantCIDRs) {
+		t.Fatalf("upstream-direct ip_cidr = %#v, want %#v", upstreamCIDRs, wantCIDRs)
+	}
+
+	routeRules := route["rules"].([]any)
+	if !hasRouteRule(routeRules, "upstream-direct", "direct") {
+		t.Fatalf("route.rules = %#v, want upstream-direct -> direct", routeRules)
+	}
+	// upstream-direct must precede proxy-exceptions so spoofed Reality SNI cannot loop back into proxy.
+	var upstreamIdx, proxyExcIdx int = -1, -1
+	for i, raw := range routeRules {
+		r := raw.(map[string]any)
+		if tags, ok := r["rule_set"].([]any); ok {
+			if containsAnyString(tags, "upstream-direct") {
+				upstreamIdx = i
+			}
+			if containsAnyString(tags, "proxy-exceptions") {
+				proxyExcIdx = i
+			}
+		}
+	}
+	if upstreamIdx < 0 || proxyExcIdx < 0 || upstreamIdx >= proxyExcIdx {
+		t.Fatalf("rule order upstream-direct=%d proxy-exceptions=%d, want upstream-direct before proxy-exceptions", upstreamIdx, proxyExcIdx)
 	}
 }

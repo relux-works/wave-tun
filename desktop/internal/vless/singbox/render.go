@@ -1,12 +1,17 @@
 package singbox
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
@@ -30,8 +35,143 @@ type OverlayDNS struct {
 }
 
 type RenderOptions struct {
-	OverlayDNS  *OverlayDNS
-	TunnelIdent []string
+	OverlayDNS            *OverlayDNS
+	TunnelIdent           []string
+	UpstreamRouteExcludes []string
+}
+
+// UpstreamHostLookupFunc resolves a domain host to IP addresses.
+// Callers may inject a custom implementation in unit tests for deterministic offline execution.
+type UpstreamHostLookupFunc func(ctx context.Context, host string) ([]netip.Addr, error)
+
+const (
+	defaultUpstreamResolveTimeout = 3 * time.Second
+	maxResolvedUpstreamExcludes   = 32
+)
+
+var benchmarkFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
+
+// ResolveUpstreamRouteExcludes resolves host into canonical, sorted, deduplicated
+// /32 and /128 host CIDRs suitable for tun.route_exclude_address and upstream-direct.
+// IP literals (including IPv4-mapped IPv6) are returned immediately without DNS I/O.
+func ResolveUpstreamRouteExcludes(ctx context.Context, host string, lookup UpstreamHostLookupFunc) ([]string, error) {
+	return ResolveUpstreamRouteExcludesWithDirectDNS(ctx, host, config.DirectDNSConfig{}, lookup)
+}
+
+// ResolveUpstreamRouteExcludesWithDirectDNS resolves host into canonical /32 and /128
+// CIDRs with a bounded timeout. When lookup is nil, it tries the system resolver first
+// and falls back to direct UDP DNS (when configured) if system DNS fails or returns
+// only non-routable/FakeIP addresses.
+func ResolveUpstreamRouteExcludesWithDirectDNS(ctx context.Context, host string, direct config.DirectDNSConfig, lookup UpstreamHostLookupFunc) ([]string, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return nil, nil
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return []string{hostAddrToPrefix(addr).String()}, nil
+	}
+	host = strings.TrimSuffix(host, ".")
+	if host == "" {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, defaultUpstreamResolveTimeout)
+	defer cancel()
+
+	if lookup != nil {
+		addrs, err := lookup(resolveCtx, host)
+		if err != nil {
+			return nil, err
+		}
+		return filterResolvedUpstreamCIDRs(host, addrs)
+	}
+
+	fallback := directUDPUpstreamLookup(direct)
+	primaryCtx := resolveCtx
+	var primaryCancel context.CancelFunc
+	if fallback != nil {
+		primaryCtx, primaryCancel = context.WithTimeout(resolveCtx, defaultUpstreamResolveTimeout/2)
+		defer primaryCancel()
+	}
+	addrs, primaryErr := defaultUpstreamHostLookup(primaryCtx, host)
+	if primaryErr == nil {
+		if cidrs, ferr := filterResolvedUpstreamCIDRs(host, addrs); ferr == nil {
+			return cidrs, nil
+		} else {
+			primaryErr = ferr
+		}
+	}
+	if fallback != nil && resolveCtx.Err() == nil {
+		if fbAddrs, fbErr := fallback(resolveCtx, host); fbErr == nil {
+			if cidrs, ferr := filterResolvedUpstreamCIDRs(host, fbAddrs); ferr == nil {
+				return cidrs, nil
+			}
+		}
+	}
+	return nil, primaryErr
+}
+
+func defaultUpstreamHostLookup(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+func directUDPUpstreamLookup(direct config.DirectDNSConfig) UpstreamHostLookupFunc {
+	if !strings.EqualFold(strings.TrimSpace(direct.Type), "udp") {
+		return nil
+	}
+	addr := strings.TrimSpace(direct.Address)
+	if addr == "" || direct.Port <= 0 {
+		return nil
+	}
+	target := net.JoinHostPort(addr, strconv.Itoa(direct.Port))
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "udp", target)
+		},
+	}
+	return func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return resolver.LookupNetIP(ctx, "ip", host)
+	}
+}
+
+func hostAddrToPrefix(addr netip.Addr) netip.Prefix {
+	addr = addr.Unmap().WithZone("")
+	return netip.PrefixFrom(addr, addr.BitLen())
+}
+
+func filterResolvedUpstreamCIDRs(host string, addrs []netip.Addr) ([]string, error) {
+	seen := make(map[string]struct{}, len(addrs))
+	cidrs := make([]string, 0, len(addrs))
+	for _, raw := range addrs {
+		if !raw.IsValid() {
+			continue
+		}
+		addr := raw.Unmap().WithZone("")
+		if addr.IsUnspecified() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
+			continue
+		}
+		if addr.Is4() && benchmarkFakeIPPrefix.Contains(addr) {
+			continue
+		}
+		cidr := netip.PrefixFrom(addr, addr.BitLen()).String()
+		if _, ok := seen[cidr]; ok {
+			continue
+		}
+		seen[cidr] = struct{}{}
+		cidrs = append(cidrs, cidr)
+	}
+	slices.Sort(cidrs)
+	if len(cidrs) > maxResolvedUpstreamExcludes {
+		cidrs = cidrs[:maxResolvedUpstreamExcludes]
+	}
+	if len(cidrs) == 0 {
+		return nil, fmt.Errorf("no usable IP addresses resolved for %q", host)
+	}
+	return cidrs, nil
 }
 
 func Render(cfg config.ProjectConfig, profile model.Profile) ([]byte, error) {
@@ -43,9 +183,10 @@ func RenderWithOptions(cfg config.ProjectConfig, profile model.Profile, options 
 	if err != nil {
 		return nil, err
 	}
+	upstreamExcludes := append(upstreamRouteExcludeCIDRs(profile), options.UpstreamRouteExcludes...)
 	return renderWithProxyOutbound(cfg, profile, options, proxyRenderBackend{
 		Outbound:              proxyOutbound,
-		UpstreamRouteExcludes: upstreamRouteExcludeCIDRs(profile),
+		UpstreamRouteExcludes: upstreamExcludes,
 	})
 }
 
@@ -57,18 +198,21 @@ func RenderXrayFrontendWithOptions(cfg config.ProjectConfig, profile model.Profi
 		"server_port": cfg.XraySocksPort(),
 		"version":     "5",
 	}
+	upstreamExcludes := append(upstreamRouteExcludeCIDRs(profile), options.UpstreamRouteExcludes...)
 	return renderWithProxyOutbound(cfg, profile, options, proxyRenderBackend{
-		Outbound:           proxyOutbound,
-		DirectProcessNames: cfg.XrayProcessNames(),
-		DirectDNSDomains:   upstreamDirectDNSDomains(profile),
+		Outbound:              proxyOutbound,
+		UpstreamRouteExcludes: upstreamExcludes,
+		DirectProcessNames:    cfg.XrayProcessNames(),
+		DirectDNSDomains:      upstreamDirectDNSDomains(profile),
 	})
 }
 
 // RenderAWGFrontendWithOptions preserves endpoint and process loop protections.
 func RenderAWGFrontendWithOptions(cfg config.ProjectConfig, profile model.Profile, options RenderOptions) ([]byte, error) {
+	upstreamExcludes := append(upstreamRouteExcludeCIDRs(profile), options.UpstreamRouteExcludes...)
 	return renderWithProxyOutbound(cfg, profile, options, proxyRenderBackend{
 		Outbound:              map[string]any{"type": "socks", "tag": "proxy", "server": cfg.AWGSocksListen(), "server_port": cfg.AWGSocksPort(), "version": "5"},
-		UpstreamRouteExcludes: upstreamRouteExcludeCIDRs(profile),
+		UpstreamRouteExcludes: upstreamExcludes,
 		DirectProcessNames:    cfg.AWGProcessNames(),
 		AWG:                   true,
 	})
@@ -119,6 +263,7 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 	useBypassExcludeDNSRules := mode == config.RenderModeTun && useBypassExcludes
 	useOverlayBypassDNSRules := useOverlayDNS && len(overlayDNS.BypassDomains) > 0
 	upstreamRouteExcludes := normalizeRouteExcludes(backend.UpstreamRouteExcludes)
+	slices.Sort(upstreamRouteExcludes)
 
 	var dnsProxyServer map[string]any
 	switch proxyType {
@@ -639,6 +784,9 @@ func normalizeRouteExcludes(values []string) []string {
 			continue
 		}
 		if pfx, err := netip.ParsePrefix(value); err == nil {
+			if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
+				pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
+			}
 			value = pfx.Masked().String()
 		}
 		if _, ok := seen[value]; ok {

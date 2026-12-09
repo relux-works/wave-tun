@@ -69,6 +69,7 @@ var (
 )
 var lookPathFunc = exec.LookPath
 var profileProbeDialContext = (&net.Dialer{}).DialContext
+var lookupUpstreamHostCLI singbox.UpstreamHostLookupFunc
 var currentSessionStateForSelection = currentSessionState
 
 // preflightReplacement checks what session start needs and can be verified
@@ -841,6 +842,11 @@ func (a *App) prepareStartContext(ctx context.Context, cfg config.ProjectConfig,
 		xrayData, err = xray.Render(cfg, profile)
 		if err != nil {
 			return preparedStart{}, err
+		}
+		if excludes, resolveErr := singbox.ResolveUpstreamRouteExcludesWithDirectDNS(ctx, profile.Host, cfg.DirectResolver(), lookupUpstreamHostCLI); resolveErr != nil {
+			fmt.Fprintf(a.stderr, "warning: could not pre-resolve xray upstream %q for TUN route exclusion: %v\n", profile.Host, resolveErr)
+		} else if len(excludes) > 0 {
+			renderOptions.UpstreamRouteExcludes = append(renderOptions.UpstreamRouteExcludes, excludes...)
 		}
 		data, err = singbox.RenderXrayFrontendWithOptions(cfg, profile, renderOptions)
 		if err != nil {
