@@ -88,7 +88,7 @@ func ResolveUpstreamRouteExcludesWithDirectDNS(ctx context.Context, host string,
 		return filterResolvedUpstreamCIDRs(host, addrs)
 	}
 
-	fallback := directUDPUpstreamLookup(direct)
+	fallback := directUpstreamLookup(direct)
 	primaryCtx := resolveCtx
 	var primaryCancel context.CancelFunc
 	if fallback != nil {
@@ -117,8 +117,9 @@ func defaultUpstreamHostLookup(ctx context.Context, host string) ([]netip.Addr, 
 	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 }
 
-func directUDPUpstreamLookup(direct config.DirectDNSConfig) UpstreamHostLookupFunc {
-	if !strings.EqualFold(strings.TrimSpace(direct.Type), "udp") {
+func directUpstreamLookup(direct config.DirectDNSConfig) UpstreamHostLookupFunc {
+	netType := strings.ToLower(strings.TrimSpace(direct.Type))
+	if netType != "udp" && netType != "tcp" {
 		return nil
 	}
 	addr := strings.TrimSpace(direct.Address)
@@ -130,7 +131,7 @@ func directUDPUpstreamLookup(direct config.DirectDNSConfig) UpstreamHostLookupFu
 		PreferGo: true,
 		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
-			return d.DialContext(ctx, "udp", target)
+			return d.DialContext(ctx, netType, target)
 		},
 	}
 	return func(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -278,6 +279,36 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 			"server":      proxyResolver.Address,
 			"server_port": port,
 			"detour":      "proxy",
+		}
+	case "https":
+		port := proxyResolver.Port
+		if port <= 0 {
+			port = config.DefaultProxyDNSHTTPSPort
+		}
+		if port < 1 || port > 65535 {
+			return nil, fmt.Errorf("dns.proxy_resolver.port %d must be between 1 and 65535", port)
+		}
+		if strings.TrimSpace(proxyResolver.TLSServerName) == "" {
+			return nil, fmt.Errorf("dns.proxy_resolver.tls_server_name is required when dns.proxy_resolver.type is https")
+		}
+		path := strings.TrimSpace(proxyResolver.Path)
+		if path == "" {
+			path = config.DefaultProxyDNSHTTPSPath
+		}
+		if err := config.ValidateProxyDNSPath(path, "dns.proxy_resolver.path"); err != nil {
+			return nil, err
+		}
+		dnsProxyServer = map[string]any{
+			"type":        "https",
+			"tag":         "dns-proxy",
+			"server":      proxyResolver.Address,
+			"server_port": port,
+			"path":        path,
+			"detour":      "proxy",
+			"tls": map[string]any{
+				"enabled":     true,
+				"server_name": proxyResolver.TLSServerName,
+			},
 		}
 	case "tls":
 		dnsProxyServer = map[string]any{
@@ -513,17 +544,26 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 		}
 	}
 
+	dnsCacheCapacity := cfg.DNSCacheCapacity()
+	if dnsCacheCapacity != 0 && (dnsCacheCapacity < config.MinDNSCacheCapacity || dnsCacheCapacity > config.MaxDNSCacheCapacity) {
+		return nil, fmt.Errorf("dns.cache_capacity %d must be between %d and %d", dnsCacheCapacity, config.MinDNSCacheCapacity, config.MaxDNSCacheCapacity)
+	}
+	dnsRoot := map[string]any{
+		"servers":         dnsServers,
+		"rules":           dnsRules,
+		"final":           "dns-proxy",
+		"strategy":        dnsStrategy,
+		"reverse_mapping": true,
+	}
+	if dnsCacheCapacity > 0 {
+		dnsRoot["cache_capacity"] = dnsCacheCapacity
+	}
+
 	root := map[string]any{
 		"log": map[string]any{
 			"level": cfg.LogLevel(),
 		},
-		"dns": map[string]any{
-			"servers":         dnsServers,
-			"rules":           dnsRules,
-			"final":           "dns-proxy",
-			"strategy":        dnsStrategy,
-			"reverse_mapping": true,
-		},
+		"dns":      dnsRoot,
 		"inbounds": inbounds,
 		"outbounds": []any{
 			proxyOutbound,

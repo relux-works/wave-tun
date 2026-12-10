@@ -2,6 +2,7 @@ package config
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
@@ -510,6 +511,178 @@ func TestScopedDNSAndPartialProxyResolverRegressions(t *testing.T) {
 		}
 		if effEU.FlushWebKitNetworking() {
 			t.Fatal("expected egress/eu profile override FlushWebKitNetworking=false")
+		}
+	})
+}
+
+func TestProxyDNSHTTPSAndCacheCapacityValidationAndMerging(t *testing.T) {
+	t.Parallel()
+
+	t.Run("partial JSON proxy_resolver https defaults to 1.1.1.1:443 /dns-query cloudflare-dns.com", func(t *testing.T) {
+		raw := []byte(`{
+			"source": {"mode": "proxy", "url": "https://example.invalid/sub"},
+			"dns": {"proxy_resolver": {"type": "https"}, "cache_capacity": 4096}
+		}`)
+		loaded, err := ValidateRawForPath(raw, "configs/local.json", false)
+		if err != nil {
+			t.Fatalf("ValidateRawForPath(https) unexpected error: %v", err)
+		}
+		got := loaded.ProxyResolver()
+		if got.Type != "https" || got.Address != "1.1.1.1" || got.Port != 443 || got.Path != "/dns-query" || got.TLSServerName != DefaultProxyDNSTLSServerName {
+			t.Fatalf("partial https ProxyResolver = %+v", got)
+		}
+		if loaded.DNSCacheCapacity() != 4096 {
+			t.Fatalf("DNSCacheCapacity() = %d, want 4096", loaded.DNSCacheCapacity())
+		}
+	})
+
+	t.Run("custom IP https with explicit SNI, custom port, custom path, and server/profile override transitions", func(t *testing.T) {
+		cfg := Default()
+		cfg.Source = SourceConfig{}
+		cfg.DNS.CacheCapacity = 4096
+		cfg.DNS.ProxyResolver = ProxyDNSConfig{
+			Type:          "tls",
+			Address:       "8.8.4.4",
+			Port:          853,
+			TLSServerName: "dns.google",
+		}
+		cfg.Servers = map[string]ServerConfig{
+			"egress": {
+				Source: SourceConfig{Mode: SourceModeProxy, URL: "https://example.invalid/sub"},
+				Engine: &EngineConfig{Type: EngineXray},
+				DNS: &DNSConfig{
+					CacheCapacity: 8192,
+					ProxyResolver: ProxyDNSConfig{
+						Type: "https",
+						Path: "/resolve",
+					},
+				},
+				Profiles: map[string]ProfileConfig{
+					"doh": {Selector: "US"},
+					"plain": {
+						Selector: "EU",
+						DNS: &DNSConfig{
+							ProxyResolver: ProxyDNSConfig{Type: "udp"},
+						},
+					},
+				},
+			},
+		}
+		cfg.Current = &CurrentConfig{Server: "egress", Profile: "doh"}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() DoH server/profile config error: %v", err)
+		}
+		got := cfg.ProxyResolver()
+		if got.Type != "https" || got.Address != "8.8.4.4" || got.Port != 443 || got.TLSServerName != "dns.google" || got.Path != "/resolve" {
+			t.Fatalf("effective DoH ProxyResolver = %+v", got)
+		}
+		if cfg.DNSCacheCapacity() != 8192 {
+			t.Fatalf("effective DNSCacheCapacity = %d, want 8192", cfg.DNSCacheCapacity())
+		}
+
+		effPlain, _, err := cfg.Effective(SelectionOptions{Server: "egress", Profile: "plain"})
+		if err != nil {
+			t.Fatalf("Effective(plain) error: %v", err)
+		}
+		gotPlain := effPlain.ProxyResolver()
+		if gotPlain.Type != "udp" || gotPlain.Port != 53 || gotPlain.Path != "" {
+			t.Fatalf("effective plain override from DoH = %+v, want udp:53 empty path", gotPlain)
+		}
+	})
+
+	t.Run("negative refusals for invalid DoH path, missing SNI, bad port, and out-of-range cache_capacity", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*ProjectConfig)
+		}{
+			{
+				name: "https custom IP missing tls_server_name",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.ProxyResolver = ProxyDNSConfig{Type: "https", Address: "8.8.4.4"}
+				},
+			},
+			{
+				name: "https path missing leading slash",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.ProxyResolver = ProxyDNSConfig{Type: "https", Address: "1.1.1.1", Path: "dns-query"}
+				},
+			},
+			{
+				name: "https path with query string",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.ProxyResolver = ProxyDNSConfig{Type: "https", Address: "1.1.1.1", Path: "/dns-query?dns=abc"}
+				},
+			},
+			{
+				name: "https path with fragment",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.ProxyResolver = ProxyDNSConfig{Type: "https", Address: "1.1.1.1", Path: "/dns-query#frag"}
+				},
+			},
+			{
+				name: "https path with whitespace",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.ProxyResolver = ProxyDNSConfig{Type: "https", Address: "1.1.1.1", Path: "/dns query"}
+				},
+			},
+			{
+				name: "https path with control character",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.ProxyResolver = ProxyDNSConfig{Type: "https", Address: "1.1.1.1", Path: "/dns\nquery"}
+				},
+			},
+			{
+				name: "https path with parent traversal",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.ProxyResolver = ProxyDNSConfig{Type: "https", Address: "1.1.1.1", Path: "/dns/../query"}
+				},
+			},
+			{
+				name: "https path exceeding 256 bytes",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.ProxyResolver = ProxyDNSConfig{Type: "https", Address: "1.1.1.1", Path: "/" + strings.Repeat("a", 256)}
+				},
+			},
+			{
+				name: "path set on tls transport",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.ProxyResolver = ProxyDNSConfig{Type: "tls", Address: "1.1.1.1", Path: "/dns-query"}
+				},
+			},
+			{
+				name: "path set on udp transport",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.ProxyResolver = ProxyDNSConfig{Type: "udp", Address: "1.1.1.1", Path: "/dns-query"}
+				},
+			},
+			{
+				name: "https out-of-range port",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.ProxyResolver = ProxyDNSConfig{Type: "https", Address: "1.1.1.1", Port: 70000}
+				},
+			},
+			{
+				name: "negative cache_capacity",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.CacheCapacity = -1
+				},
+			},
+			{
+				name: "cache_capacity exceeding max bound",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.CacheCapacity = MaxDNSCacheCapacity + 1
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := Default()
+				tc.mutate(&cfg)
+				err := cfg.Validate()
+				if !dsl.IsRefusal(err, dsl.RefusalInvalidDSL) {
+					t.Fatalf("%s: got err=%v, want %s", tc.name, err, dsl.RefusalInvalidDSL)
+				}
+			})
 		}
 	})
 }

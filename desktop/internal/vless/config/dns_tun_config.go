@@ -18,8 +18,13 @@ const (
 
 	DefaultProxyDNSAddress       = "1.1.1.1"
 	DefaultProxyDNSTLSPort       = 853
+	DefaultProxyDNSHTTPSPort     = 443
+	DefaultProxyDNSHTTPSPath     = "/dns-query"
 	DefaultProxyDNSPlainPort     = 53
 	DefaultProxyDNSTLSServerName = "cloudflare-dns.com"
+
+	MinDNSCacheCapacity = 1
+	MaxDNSCacheCapacity = 65536
 
 	DefaultTunMTU             = 1400
 	DefaultTunFallbackAddress = "198.18.0.1/30"
@@ -27,7 +32,7 @@ const (
 
 var (
 	allowedDirectDNSTypes = []string{"udp", "tcp"}
-	allowedProxyDNSTypes  = []string{"tls", "tcp", "udp"}
+	allowedProxyDNSTypes  = []string{"tls", "https", "tcp", "udp"}
 	allowedDNSStrategies  = []string{"prefer_ipv4", "ipv4_only", "ipv6_only", "prefer_ipv6"}
 )
 
@@ -46,6 +51,50 @@ func isPlainProxyDNSType(typ string) bool {
 	return t == "tcp" || t == "udp"
 }
 
+func defaultProxyPortForType(typ string) int {
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "tcp", "udp":
+		return DefaultProxyDNSPlainPort
+	case "https":
+		return DefaultProxyDNSHTTPSPort
+	default:
+		return DefaultProxyDNSTLSPort
+	}
+}
+
+// ValidateProxyDNSPath checks that a DoH request path is a clean absolute URL
+// path without whitespace, control characters, query strings, fragments, or
+// traversal segments.
+func ValidateProxyDNSPath(rawPath, fieldPath string) error {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return nil
+	}
+	if len(p) > 256 {
+		return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
+			fmt.Sprintf("%s %q exceeds maximum length of 256 bytes", fieldPath, rawPath)),
+			fieldPath)
+	}
+	if !strings.HasPrefix(p, "/") {
+		return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
+			fmt.Sprintf("%s %q must start with '/' (for example %q)", fieldPath, rawPath, DefaultProxyDNSHTTPSPath)),
+			fieldPath)
+	}
+	if strings.ContainsAny(p, "?#\\") || strings.ContainsFunc(p, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
+			fmt.Sprintf("%s %q must be a plain URL path without whitespace, control characters, query, or fragment", fieldPath, rawPath)),
+			fieldPath)
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
+				fmt.Sprintf("%s %q must not contain parent directory traversal segments", fieldPath, rawPath)),
+				fieldPath)
+		}
+	}
+	return nil
+}
+
 func mergeDNSConfig(base DNSConfig, override *DNSConfig) DNSConfig {
 	if override == nil {
 		return base
@@ -54,14 +103,20 @@ func mergeDNSConfig(base DNSConfig, override *DNSConfig) DNSConfig {
 	if v := strings.TrimSpace(override.Strategy); v != "" {
 		result.Strategy = v
 	}
+	if override.CacheCapacity != 0 {
+		result.CacheCapacity = override.CacheCapacity
+	}
 
 	prevProxyType := strings.ToLower(strings.TrimSpace(result.ProxyResolver.Type))
 	prevProxyAddr := strings.TrimSpace(result.ProxyResolver.Address)
 	if v := strings.TrimSpace(override.ProxyResolver.Type); v != "" {
 		newType := strings.ToLower(v)
-		if isPlainProxyDNSType(newType) != isPlainProxyDNSType(prevProxyType) && override.ProxyResolver.Port == 0 {
-			// Do not carry a DoT port (853) into plain tcp/udp or port 53 into tls.
+		if defaultProxyPortForType(newType) != defaultProxyPortForType(prevProxyType) && override.ProxyResolver.Port == 0 {
+			// Do not carry a DoT (853), DoH (443), or plain (53) port across transport families.
 			result.ProxyResolver.Port = 0
+		}
+		if newType != "https" && strings.TrimSpace(override.ProxyResolver.Path) == "" {
+			result.ProxyResolver.Path = ""
 		}
 		result.ProxyResolver.Type = v
 	}
@@ -77,6 +132,9 @@ func mergeDNSConfig(base DNSConfig, override *DNSConfig) DNSConfig {
 	}
 	if v := strings.TrimSpace(override.ProxyResolver.TLSServerName); v != "" {
 		result.ProxyResolver.TLSServerName = v
+	}
+	if v := strings.TrimSpace(override.ProxyResolver.Path); v != "" {
+		result.ProxyResolver.Path = v
 	}
 
 	if v := strings.TrimSpace(override.DirectResolver.Type); v != "" {
@@ -99,15 +157,16 @@ func mergeDNSConfig(base DNSConfig, override *DNSConfig) DNSConfig {
 }
 
 // resolveProxyDNS applies transport-aware defaults lazily without leaking
-// DoT defaults (port 853, cloudflare-dns.com) onto partial tcp/udp or custom-IP configs.
+// DoT defaults (port 853, cloudflare-dns.com) onto partial https/tcp/udp or custom-IP configs.
 func resolveProxyDNS(raw ProxyDNSConfig) ProxyDNSConfig {
 	out := ProxyDNSConfig{
 		Type:          strings.ToLower(strings.TrimSpace(raw.Type)),
 		Address:       strings.TrimSpace(raw.Address),
 		Port:          raw.Port,
 		TLSServerName: strings.TrimSpace(raw.TLSServerName),
+		Path:          strings.TrimSpace(raw.Path),
 	}
-	if out.Type == "" && out.Address == "" && out.Port == 0 && out.TLSServerName == "" {
+	if out.Type == "" && out.Address == "" && out.Port == 0 && out.TLSServerName == "" && out.Path == "" {
 		return ProxyDNSConfig{
 			Address:       DefaultProxyDNSAddress,
 			Port:          DefaultProxyDNSTLSPort,
@@ -121,14 +180,13 @@ func resolveProxyDNS(raw ProxyDNSConfig) ProxyDNSConfig {
 		out.Address = addr.Unmap().String()
 	}
 	if out.Port == 0 {
-		if isPlainProxyDNSType(out.Type) {
-			out.Port = DefaultProxyDNSPlainPort
-		} else {
-			out.Port = DefaultProxyDNSTLSPort
-		}
+		out.Port = defaultProxyPortForType(out.Type)
 	}
 	if !isPlainProxyDNSType(out.Type) && out.TLSServerName == "" && out.Address == DefaultProxyDNSAddress {
 		out.TLSServerName = DefaultProxyDNSTLSServerName
+	}
+	if out.Type == "https" && out.Path == "" {
+		out.Path = DefaultProxyDNSHTTPSPath
 	}
 	return out
 }
@@ -233,6 +291,15 @@ func (c ProjectConfig) DNSStrategy() string {
 		return effective.DNSStrategy()
 	}
 	return strings.ToLower(strings.TrimSpace(c.DNS.Strategy))
+}
+
+// DNSCacheCapacity returns the explicitly configured sing-box DNS LRU cache
+// capacity, or 0 when omitted (sing-box defaults to 1024).
+func (c ProjectConfig) DNSCacheCapacity() int {
+	if effective, ok := c.effectiveFromServers(); ok {
+		return effective.DNSCacheCapacity()
+	}
+	return c.DNS.CacheCapacity
 }
 
 // FlushWebKitNetworking reports whether macOS DNS cache flushing and
@@ -392,6 +459,16 @@ func validateDNSBlock(dnsCfg DNSConfig, pathPrefix string, partial bool) error {
 			fmt.Sprintf("%s.proxy_resolver.port %d must be between 1 and 65535", pathPrefix, dnsCfg.ProxyResolver.Port)),
 			pathPrefix+".proxy_resolver.port")
 	}
+	if rawProxyPath := strings.TrimSpace(dnsCfg.ProxyResolver.Path); rawProxyPath != "" {
+		if rawProxyType != "" && rawProxyType != "https" {
+			return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
+				fmt.Sprintf(`%s.proxy_resolver.path is only valid when %s.proxy_resolver.type is "https"`, pathPrefix, pathPrefix)),
+				pathPrefix+".proxy_resolver.path")
+		}
+		if err := ValidateProxyDNSPath(rawProxyPath, pathPrefix+".proxy_resolver.path"); err != nil {
+			return err
+		}
+	}
 
 	// Strategy check
 	if rawStrategy := strings.ToLower(strings.TrimSpace(dnsCfg.Strategy)); rawStrategy != "" {
@@ -400,6 +477,11 @@ func validateDNSBlock(dnsCfg DNSConfig, pathPrefix string, partial bool) error {
 				fmt.Sprintf("%s.strategy %q must be one of: %s", pathPrefix, dnsCfg.Strategy, strings.Join(allowedDNSStrategies, ", "))),
 				pathPrefix+".strategy")
 		}
+	}
+	if dnsCfg.CacheCapacity != 0 && (dnsCfg.CacheCapacity < MinDNSCacheCapacity || dnsCfg.CacheCapacity > MaxDNSCacheCapacity) {
+		return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
+			fmt.Sprintf("%s.cache_capacity %d must be between %d and %d", pathPrefix, dnsCfg.CacheCapacity, MinDNSCacheCapacity, MaxDNSCacheCapacity)),
+			pathPrefix+".cache_capacity")
 	}
 	return nil
 }
@@ -461,9 +543,9 @@ func (c ProjectConfig) validateDirectDNSAndTUN() error {
 		return err
 	}
 
-	// Validate resolved proxy_resolver IP literal, port, and TLS SNI
+	// Validate resolved proxy_resolver IP literal, port, path, and TLS SNI
 	resolvedProxy := resolveProxyDNS(c.DNS.ProxyResolver)
-	if strings.TrimSpace(c.DNS.ProxyResolver.Address) == "" && strings.TrimSpace(c.DNS.ProxyResolver.Type) == "" && c.DNS.ProxyResolver.Port == 0 && strings.TrimSpace(c.DNS.ProxyResolver.TLSServerName) == "" && c.Render != nil {
+	if strings.TrimSpace(c.DNS.ProxyResolver.Address) == "" && strings.TrimSpace(c.DNS.ProxyResolver.Type) == "" && c.DNS.ProxyResolver.Port == 0 && strings.TrimSpace(c.DNS.ProxyResolver.TLSServerName) == "" && strings.TrimSpace(c.DNS.ProxyResolver.Path) == "" && c.Render != nil {
 		resolvedProxy = resolveProxyDNS(c.Render.ProxyDNS)
 	}
 	proxyAddr, pErr := netip.ParseAddr(strings.TrimSpace(resolvedProxy.Address))
@@ -485,8 +567,18 @@ func (c ProjectConfig) validateDirectDNSAndTUN() error {
 	}
 	if !isPlainProxyDNSType(resolvedProxy.Type) && strings.TrimSpace(resolvedProxy.TLSServerName) == "" {
 		return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
-			"dns.proxy_resolver.tls_server_name is required when dns.proxy_resolver.type is tls or default"),
+			"dns.proxy_resolver.tls_server_name is required when dns.proxy_resolver.type is tls, https, or default"),
 			"dns.proxy_resolver.tls_server_name")
+	}
+	if strings.TrimSpace(resolvedProxy.Path) != "" {
+		if resolvedProxy.Type != "https" {
+			return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
+				`dns.proxy_resolver.path is only valid when dns.proxy_resolver.type is "https"`),
+				"dns.proxy_resolver.path")
+		}
+		if err := ValidateProxyDNSPath(resolvedProxy.Path, "dns.proxy_resolver.path"); err != nil {
+			return err
+		}
 	}
 
 	// 2. Enforce macOS DNS handoff anti-leak invariant: direct_resolver.route_exclude_cidr

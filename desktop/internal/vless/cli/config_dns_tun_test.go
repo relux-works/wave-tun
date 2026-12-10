@@ -290,3 +290,87 @@ func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
 		t.Fatalf("validate --strict failed: code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
 }
+
+func TestConfiguratorDNSHTTPSAndCacheCapacity(t *testing.T) {
+	cfgPath := setupConfiguratorFixture(t)
+	run := func(args ...string) (int, string, string) {
+		var stdout, stderr bytes.Buffer
+		app := NewWithName(&stdout, &stderr, "wave-tun")
+		return app.Run(args), stdout.String(), stderr.String()
+	}
+
+	// 1. Positive: switch proxy resolver to DoH (https) with custom IP + SNI + custom path, and set cache_capacity.
+	code, out, errOut := run("config", "dns", "proxy", "set",
+		"--type", "https", "--address", "8.8.4.4", "--tls-server-name", "dns.google", "--path", "/resolve",
+		"--config", cfgPath, "--no-apply", "--json")
+	if code != 0 {
+		t.Fatalf("dns proxy set https failed code=%d stdout=%s stderr=%s", code, out, errOut)
+	}
+	code, out, errOut = run("config", "dns", "cache-capacity", "set", "4096",
+		"--config", cfgPath, "--no-apply", "--json")
+	if code != 0 {
+		t.Fatalf("dns cache-capacity set 4096 failed code=%d stdout=%s stderr=%s", code, out, errOut)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load() error: %v", err)
+	}
+	if got := cfg.ProxyResolver(); got.Type != "https" || got.Address != "8.8.4.4" || got.Port != 443 || got.TLSServerName != "dns.google" || got.Path != "/resolve" {
+		t.Fatalf("loaded DoH ProxyResolver = %+v", got)
+	}
+	if cfg.DNSCacheCapacity() != 4096 {
+		t.Fatalf("loaded DNSCacheCapacity() = %d, want 4096", cfg.DNSCacheCapacity())
+	}
+
+	// `dns get --json` surfaces path and cache_capacity cleanly.
+	code, out, errOut = run("config", "dns", "get", "--config", cfgPath, "--json")
+	if code != 0 || !strings.Contains(out, `"path": "/resolve"`) || !strings.Contains(out, `"cache_capacity": 4096`) {
+		t.Fatalf("dns get missing DoH/cache_capacity: code=%d stdout=%s stderr=%s", code, out, errOut)
+	}
+
+	// 2. Negative: invalid path, missing SNI on custom IP, and out-of-range cache_capacity leave config untouched.
+	snapshot, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"invalid https path", []string{"config", "dns", "proxy", "set", "--path", "bad-path", "--config", cfgPath, "--no-apply", "--json"}},
+		{"path on tls", []string{"config", "dns", "proxy", "set", "--type", "tls", "--path", "/dns-query", "--config", cfgPath, "--no-apply", "--json"}},
+		{"cache-capacity 0", []string{"config", "dns", "cache-capacity", "set", "0", "--config", cfgPath, "--no-apply", "--json"}},
+		{"cache-capacity negative", []string{"config", "dns", "cache-capacity", "set", "--config", cfgPath, "--no-apply", "--json", "--", "-5"}},
+		{"cache-capacity negative via mutate", []string{"config", "mutate", "--config", cfgPath, "--no-apply", "--json", `{"op":"dns.cache_capacity.set","cache_capacity":-5}`}},
+		{"cache-capacity over max", []string{"config", "dns", "cache-capacity", "set", "70000", "--config", cfgPath, "--no-apply", "--json"}},
+	} {
+		code, out, errOut = run(tc.args...)
+		if code == 0 || (!strings.Contains(out, string(dsl.RefusalInvalidDSL)) && !strings.Contains(errOut, string(dsl.RefusalInvalidDSL))) {
+			t.Fatalf("%s expected %s refusal: code=%d stdout=%s stderr=%s", tc.name, dsl.RefusalInvalidDSL, code, out, errOut)
+		}
+		after, rerr := os.ReadFile(cfgPath)
+		if rerr != nil || !bytes.Equal(snapshot, after) {
+			t.Fatalf("%s mutated config on refusal", tc.name)
+		}
+	}
+
+	// 3. Clearing cache_capacity with `auto` and switching back to `tls` resets port to 853 and drops stale path.
+	code, _, errOut = run("config", "dns", "cache-capacity", "set", "auto", "--config", cfgPath, "--no-apply")
+	if code != 0 {
+		t.Fatalf("dns cache-capacity set auto failed: code=%d stderr=%s", code, errOut)
+	}
+	code, _, errOut = run("config", "dns", "proxy", "set", "--type", "tls", "--config", cfgPath, "--no-apply")
+	if code != 0 {
+		t.Fatalf("dns proxy set tls failed: code=%d stderr=%s", code, errOut)
+	}
+	cfg, err = config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load() after reset error: %v", err)
+	}
+	if cfg.DNSCacheCapacity() != 0 {
+		t.Fatalf("DNSCacheCapacity after auto = %d, want 0", cfg.DNSCacheCapacity())
+	}
+	if got := cfg.ProxyResolver(); got.Type != "tls" || got.Port != 853 || got.Path != "" {
+		t.Fatalf("ProxyResolver after switch back to tls = %+v, want tls:853 empty path", got)
+	}
+}

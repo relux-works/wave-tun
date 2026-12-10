@@ -14,7 +14,7 @@ import (
 
 func (a *App) runConfigDNS(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintf(a.stderr, "usage: %s dns get | direct set ... | proxy set ... | strategy set <strategy> | webkit-flush set <true|false>\n", a.configCmdPrefix())
+		fmt.Fprintf(a.stderr, "usage: %s dns get | direct set ... | proxy set ... | strategy set <strategy> | cache-capacity set <n|auto> | webkit-flush set <true|false>\n", a.configCmdPrefix())
 		return 2
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
@@ -61,9 +61,19 @@ func (a *App) runConfigDNS(args []string) int {
 		fmt.Fprintf(a.stdout, "config: %s\n", resolvedPath)
 		fmt.Fprintf(a.stdout, "dns.direct_resolver: type=%s address=%s port=%d route_exclude_cidr=%s\n",
 			direct.Type, direct.Address, direct.Port, direct.RouteExcludeCIDR)
-		fmt.Fprintf(a.stdout, "dns.proxy_resolver:  type=%s address=%s port=%d tls_server_name=%s\n",
-			proxyType, proxy.Address, proxy.Port, proxy.TLSServerName)
+		if proxy.Path != "" {
+			fmt.Fprintf(a.stdout, "dns.proxy_resolver:  type=%s address=%s port=%d path=%s tls_server_name=%s\n",
+				proxyType, proxy.Address, proxy.Port, proxy.Path, proxy.TLSServerName)
+		} else {
+			fmt.Fprintf(a.stdout, "dns.proxy_resolver:  type=%s address=%s port=%d tls_server_name=%s\n",
+				proxyType, proxy.Address, proxy.Port, proxy.TLSServerName)
+		}
 		fmt.Fprintf(a.stdout, "dns.strategy:        %s\n", strategy)
+		cacheCap := "auto (1024)"
+		if c := cfg.DNSCacheCapacity(); c > 0 {
+			cacheCap = strconv.Itoa(c)
+		}
+		fmt.Fprintf(a.stdout, "dns.cache_capacity:  %s\n", cacheCap)
 		fmt.Fprintf(a.stdout, "dns.flush_webkit_networking: %t\n", cfg.FlushWebKitNetworking())
 		return 0
 
@@ -144,7 +154,7 @@ func (a *App) runConfigDNS(args []string) int {
 
 	case "proxy":
 		if len(rest) == 0 || strings.ToLower(strings.TrimSpace(rest[0])) != "set" {
-			fmt.Fprintf(a.stderr, "usage: %s dns proxy set [--address ip] [--port n] [--type tls|tcp|udp|auto] [--tls-server-name name] [--config path] [--no-apply] [--dry-run] [--json]\n", a.configCmdPrefix())
+			fmt.Fprintf(a.stderr, "usage: %s dns proxy set [--address ip] [--port n] [--type tls|https|tcp|udp|auto] [--tls-server-name name] [--path /dns-query] [--config path] [--no-apply] [--dry-run] [--json]\n", a.configCmdPrefix())
 			return 2
 		}
 		norm, err := normalizeConfigArgs(rest[1:], map[string]bool{
@@ -153,6 +163,7 @@ func (a *App) runConfigDNS(args []string) int {
 			"port":            true,
 			"type":            true,
 			"tls-server-name": true,
+			"path":            true,
 		})
 		if err != nil {
 			fmt.Fprintln(a.stderr, err)
@@ -163,15 +174,16 @@ func (a *App) runConfigDNS(args []string) int {
 		configPath := fs.String("config", "", "Path to config file")
 		address := fs.String("address", "", "Proxy DNS address")
 		port := fs.Int("port", 0, "Proxy DNS port")
-		resolverType := fs.String("type", "", "Proxy DNS transport: tls, tcp, udp, or auto for backend default")
-		tlsServerName := fs.String("tls-server-name", "", "DoT TLS server name")
+		resolverType := fs.String("type", "", "Proxy DNS transport: tls, https (DoH), tcp, udp, or auto for backend default")
+		tlsServerName := fs.String("tls-server-name", "", "DoT/DoH TLS server name")
+		dnsPath := fs.String("path", "", "DoH request path (default /dns-query when type=https)")
 		noApply := fs.Bool("no-apply", false, "Save without hot-reconcile")
 		dryRun := fs.Bool("dry-run", false, "Validate and preview without saving")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		if err := fs.Parse(norm); err != nil {
 			return 2
 		}
-		if a.rejectExtraArgs(fs, a.configCmdPrefix()+" dns proxy set [--address ip] [--port n] [--type tls|tcp|udp|auto] [--tls-server-name name]") {
+		if a.rejectExtraArgs(fs, a.configCmdPrefix()+" dns proxy set [--address ip] [--port n] [--type tls|https|tcp|udp|auto] [--tls-server-name name] [--path /dns-query]") {
 			return 2
 		}
 		op := mutateOpWire{Op: "dns.proxy.set"}
@@ -197,11 +209,15 @@ func (a *App) runConfigDNS(args []string) int {
 				v := strings.TrimSpace(*tlsServerName)
 				op.TLSServerName = &v
 				anySet = true
+			case "path":
+				v := strings.TrimSpace(*dnsPath)
+				op.Path = &v
+				anySet = true
 			}
 		})
 		if !anySet {
 			resolvedForErr, _ := config.ResolveLoadPath(*configPath)
-			return a.emitRefusal(*asJSON, resolvedForErr, dsl.NewRefusal(dsl.RefusalInvalidDSL, "dns proxy set requires at least one of --address, --port, --type, or --tls-server-name"))
+			return a.emitRefusal(*asJSON, resolvedForErr, dsl.NewRefusal(dsl.RefusalInvalidDSL, "dns proxy set requires at least one of --address, --port, --type, --tls-server-name, or --path"))
 		}
 		return a.executeConfigMutation(*configPath, []mutateOpWire{op}, "dns_proxy_set", *noApply, *dryRun, *asJSON)
 
@@ -234,6 +250,44 @@ func (a *App) runConfigDNS(args []string) int {
 		}
 		op := mutateOpWire{Op: "dns.strategy.set", Strategy: &val}
 		return a.executeConfigMutation(*configPath, []mutateOpWire{op}, "dns_strategy_set", *noApply, *dryRun, *asJSON)
+
+	case "cache-capacity", "cache_capacity":
+		if len(rest) == 0 || strings.ToLower(strings.TrimSpace(rest[0])) != "set" {
+			fmt.Fprintf(a.stderr, "usage: %s dns cache-capacity set <1..65536|auto> [--config path] [--no-apply] [--dry-run] [--json]\n", a.configCmdPrefix())
+			return 2
+		}
+		norm, err := normalizeConfigArgs(rest[1:], map[string]bool{"config": true})
+		if err != nil {
+			fmt.Fprintln(a.stderr, err)
+			return 2
+		}
+		fs := flag.NewFlagSet("config dns cache-capacity set", flag.ContinueOnError)
+		fs.SetOutput(a.stderr)
+		configPath := fs.String("config", "", "Path to config file")
+		noApply := fs.Bool("no-apply", false, "Save without hot-reconcile")
+		dryRun := fs.Bool("dry-run", false, "Validate and preview without saving")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := fs.Parse(norm); err != nil {
+			return 2
+		}
+		if fs.NArg() != 1 {
+			fmt.Fprintf(a.stderr, "usage: %s dns cache-capacity set <1..65536|auto> [--config path] [--no-apply] [--dry-run] [--json]\n", a.configCmdPrefix())
+			return 2
+		}
+		rawCap := strings.TrimSpace(fs.Arg(0))
+		var val int
+		if strings.EqualFold(rawCap, "auto") {
+			val = 0
+		} else {
+			parsed, perr := strconv.Atoi(rawCap)
+			if perr != nil || parsed <= 0 {
+				resolvedForErr, _ := config.ResolveLoadPath(*configPath)
+				return a.emitRefusal(*asJSON, resolvedForErr, dsl.NewRefusal(dsl.RefusalInvalidDSL, fmt.Sprintf("invalid dns.cache_capacity %q (use %d..%d or auto)", fs.Arg(0), config.MinDNSCacheCapacity, config.MaxDNSCacheCapacity)))
+			}
+			val = parsed
+		}
+		op := mutateOpWire{Op: "dns.cache_capacity.set", CacheCapacity: &val}
+		return a.executeConfigMutation(*configPath, []mutateOpWire{op}, "dns_cache_capacity_set", *noApply, *dryRun, *asJSON)
 
 	case "webkit-flush", "flush-webkit-networking":
 		if len(rest) == 0 || strings.ToLower(strings.TrimSpace(rest[0])) != "set" {
@@ -277,7 +331,7 @@ func (a *App) runConfigDNS(args []string) int {
 		return a.executeConfigMutation(*configPath, []mutateOpWire{op}, "dns_webkit_flush_set", *noApply, *dryRun, *asJSON)
 
 	default:
-		fmt.Fprintf(a.stderr, "unknown dns subcommand %q; use get, direct, proxy, strategy, or webkit-flush\n", sub)
+		fmt.Fprintf(a.stderr, "unknown dns subcommand %q; use get, direct, proxy, strategy, cache-capacity, or webkit-flush\n", sub)
 		return 2
 	}
 }
@@ -470,6 +524,7 @@ func buildDNSView(configPath string, cfg config.ProjectConfig) map[string]any {
 		"direct_resolver":         cfg.DirectResolver(),
 		"proxy_resolver":          cfg.ProxyResolver(),
 		"strategy":                cfg.DNSStrategy(),
+		"cache_capacity":          cfg.DNSCacheCapacity(),
 		"flush_webkit_networking": cfg.FlushWebKitNetworking(),
 		"raw":                     cfg.DNS,
 	}
@@ -515,6 +570,17 @@ func effectiveStaticRouteExcludes(cfg config.ProjectConfig) []string {
 		out = append(out, v)
 	}
 	return out
+}
+
+func defaultProxyPortForTypeCLI(typ string) int {
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "tcp", "udp":
+		return config.DefaultProxyDNSPlainPort
+	case "https":
+		return config.DefaultProxyDNSHTTPSPort
+	default:
+		return config.DefaultProxyDNSTLSPort
+	}
 }
 
 func normalizeCIDRListForMutation(raws []string) ([]string, error) {

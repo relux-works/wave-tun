@@ -195,7 +195,85 @@ func TestRenderDeclarativeDirectDNSProxyDNSTUNAndProcesses(t *testing.T) {
 		}
 	})
 
-	t.Run("renderer enforces loop-free direct-DNS invariants even on unvalidated configs", func(t *testing.T) {
+	t.Run("DoH (type=https) and dns.cache_capacity render cleanly across Xray, VLESS, and AWG backends", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			port     int
+			wantPort float64
+			path     string
+			wantPath string
+			cacheCap int
+			xray     bool
+		}{
+			{"xray default 443 and /dns-query with cache_capacity 4096", 0, 443, "", "/dns-query", 4096, true},
+			{"vless custom 8443 and /resolve with omitted cache_capacity", 8443, 8443, "/resolve", "/resolve", 0, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := config.Default()
+				cfg.DNS.Strategy = "ipv4_only"
+				cfg.DNS.CacheCapacity = tc.cacheCap
+				cfg.DNS.ProxyResolver = config.ProxyDNSConfig{
+					Type:          "https",
+					Address:       "8.8.4.4",
+					Port:          tc.port,
+					TLSServerName: "dns.google",
+					Path:          tc.path,
+				}
+				var (
+					data []byte
+					err  error
+				)
+				if tc.xray {
+					cfg.Engine = &config.EngineConfig{Type: config.EngineXray}
+					data, err = RenderXrayFrontendWithOptions(cfg, profile, RenderOptions{})
+				} else {
+					data, err = RenderWithOptions(cfg, profile, RenderOptions{})
+				}
+				if err != nil {
+					t.Fatalf("render error: %v", err)
+				}
+				if err := vpncore.ValidateSingBoxConfig(data); err != nil {
+					t.Fatalf("ValidateSingBoxConfig() refused DoH config: %v", err)
+				}
+				if err := ValidateDirectDNSContract(data, cfg.DirectResolver()); err != nil {
+					t.Fatalf("ValidateDirectDNSContract() failed: %v", err)
+				}
+				renderedForSingBoxCheck = append(renderedForSingBoxCheck, data)
+
+				var root map[string]any
+				if err := json.Unmarshal(data, &root); err != nil {
+					t.Fatal(err)
+				}
+				dnsObj := root["dns"].(map[string]any)
+				if tc.cacheCap > 0 {
+					if dnsObj["cache_capacity"] != float64(tc.cacheCap) {
+						t.Fatalf("dns.cache_capacity = %v, want %d", dnsObj["cache_capacity"], tc.cacheCap)
+					}
+				} else if _, present := dnsObj["cache_capacity"]; present {
+					t.Fatalf("dns.cache_capacity should be omitted when 0, got %v", dnsObj["cache_capacity"])
+				}
+				var proxySrv map[string]any
+				for _, raw := range dnsObj["servers"].([]any) {
+					srv := raw.(map[string]any)
+					if srv["tag"] == "dns-proxy" {
+						proxySrv = srv
+					}
+				}
+				if proxySrv == nil {
+					t.Fatal("dns-proxy server missing")
+				}
+				if proxySrv["type"] != "https" || proxySrv["server"] != "8.8.4.4" || proxySrv["server_port"] != tc.wantPort || proxySrv["path"] != tc.wantPath || proxySrv["detour"] != "proxy" {
+					t.Fatalf("unexpected DoH dns-proxy server: %v", proxySrv)
+				}
+				tlsObj, ok := proxySrv["tls"].(map[string]any)
+				if !ok || tlsObj["enabled"] != true || tlsObj["server_name"] != "dns.google" {
+					t.Fatalf("unexpected DoH tls block: %v", proxySrv["tls"])
+				}
+			})
+		}
+	})
+
+	t.Run("renderer enforces loop-free direct-DNS and DoH/cache_capacity invariants even on unvalidated configs", func(t *testing.T) {
 		badLocal := config.Default()
 		badLocal.DNS.DirectResolver.Type = "local"
 		if _, err := RenderWithOptions(badLocal, profile, RenderOptions{}); err == nil {
@@ -206,6 +284,24 @@ func TestRenderDeclarativeDirectDNSProxyDNSTUNAndProcesses(t *testing.T) {
 		badHost.DNS.DirectResolver.Address = "dns.example.invalid"
 		if _, err := RenderWithOptions(badHost, profile, RenderOptions{}); err == nil {
 			t.Fatal("expected RenderWithOptions to refuse hostname direct_resolver.address")
+		}
+
+		badDoHSNI := config.Default()
+		badDoHSNI.DNS.ProxyResolver = config.ProxyDNSConfig{Type: "https", Address: "8.8.4.4"}
+		if _, err := RenderWithOptions(badDoHSNI, profile, RenderOptions{}); err == nil {
+			t.Fatal("expected RenderWithOptions to refuse https proxy_resolver without tls_server_name")
+		}
+
+		badDoHPath := config.Default()
+		badDoHPath.DNS.ProxyResolver = config.ProxyDNSConfig{Type: "https", Address: "1.1.1.1", Path: "no-leading-slash"}
+		if _, err := RenderWithOptions(badDoHPath, profile, RenderOptions{}); err == nil {
+			t.Fatal("expected RenderWithOptions to refuse invalid https path")
+		}
+
+		badCacheCap := config.Default()
+		badCacheCap.DNS.CacheCapacity = config.MaxDNSCacheCapacity + 1
+		if _, err := RenderWithOptions(badCacheCap, profile, RenderOptions{}); err == nil {
+			t.Fatal("expected RenderWithOptions to refuse out-of-range dns.cache_capacity")
 		}
 	})
 

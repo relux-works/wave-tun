@@ -292,6 +292,7 @@ type DNSConfig struct {
 	ProxyResolver         ProxyDNSConfig  `json:"proxy_resolver,omitempty"`
 	DirectResolver        DirectDNSConfig `json:"direct_resolver,omitempty"`
 	Strategy              string          `json:"strategy,omitempty"`
+	CacheCapacity         int             `json:"cache_capacity,omitempty"`
 	FlushWebKitNetworking *bool           `json:"flush_webkit_networking,omitempty"`
 }
 
@@ -329,6 +330,7 @@ type ProxyDNSConfig struct {
 	Address       string `json:"address,omitempty"`
 	Port          int    `json:"port,omitempty"`
 	TLSServerName string `json:"tls_server_name,omitempty"`
+	Path          string `json:"path,omitempty"`
 }
 
 type PrivilegedLaunchConfig struct {
@@ -1926,7 +1928,7 @@ func (c ProjectConfig) ProxyResolver() ProxyDNSConfig {
 	if effective, ok := c.effectiveFromServers(); ok {
 		return effective.ProxyResolver()
 	}
-	if c.DNS.ProxyResolver.Address != "" || c.DNS.ProxyResolver.Port != 0 || c.DNS.ProxyResolver.TLSServerName != "" || c.DNS.ProxyResolver.Type != "" {
+	if c.DNS.ProxyResolver.Address != "" || c.DNS.ProxyResolver.Port != 0 || c.DNS.ProxyResolver.TLSServerName != "" || c.DNS.ProxyResolver.Type != "" || c.DNS.ProxyResolver.Path != "" {
 		return resolveProxyDNS(c.DNS.ProxyResolver)
 	}
 	if c.Render != nil {

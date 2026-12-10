@@ -409,10 +409,11 @@ func (a *App) runConfigSchema(args []string) int {
 				"description": "Loop-free plain UDP/TCP resolver for dns-direct (local is forbidden; route_exclude_cidr defaults to <address>/32 or /128 and must contain address).",
 			},
 			"dns.proxy_resolver": map[string]any{
-				"fields":      []string{"type", "address", "port", "tls_server_name"},
-				"description": "In-tunnel resolver for dns-proxy (type tls|tcp|udp|auto; also overridable per servers.<name>.dns and servers.<name>.profiles.<profile>.dns).",
+				"fields":      []string{"type", "address", "port", "tls_server_name", "path"},
+				"description": "In-tunnel resolver for dns-proxy (type tls|https|tcp|udp|auto; https uses HTTP/2 multiplexed DoH defaulting to port 443 and path /dns-query; also overridable per servers.<name>.dns and servers.<name>.profiles.<profile>.dns).",
 			},
 			"dns.strategy":                "Optional sing-box DNS strategy override: prefer_ipv4, ipv4_only, ipv6_only, prefer_ipv6, or auto.",
+			"dns.cache_capacity":          "Optional positive integer (1..65536) setting sing-box dns.cache_capacity (omitted uses sing-box default 1024).",
 			"dns.flush_webkit_networking": "Optional boolean (default false). When true on macOS, flushes DNS cache and restarts com.apple.WebKit.Networking right after DNS handoff on tunnel start/reconnect.",
 			"network.tun": map[string]any{
 				"fields":      []string{"interface_name", "addresses", "stack", "mtu", "route_exclude_address", "fallback_address"},
@@ -441,10 +442,11 @@ func (a *App) runConfigSchema(args []string) int {
 			"rules.delete":          map[string]any{"params": []string{"id"}},
 			"catalog.upsert":        map[string]any{"params": []string{"id", "when?", "tunnels?", "description?"}},
 			"catalog.delete":        map[string]any{"params": []string{"id"}},
-			"dns.direct.set":        map[string]any{"params": []string{"address?", "port?", "type?", "route_exclude_cidr?"}},
-			"dns.proxy.set":         map[string]any{"params": []string{"address?", "port?", "type?", "tls_server_name?"}},
-			"dns.strategy.set":      map[string]any{"params": []string{"strategy"}},
-			"dns.webkit_flush.set":  map[string]any{"params": []string{"flush_webkit_networking|enabled"}},
+			"dns.direct.set":         map[string]any{"params": []string{"address?", "port?", "type?", "route_exclude_cidr?"}},
+			"dns.proxy.set":          map[string]any{"params": []string{"address?", "port?", "type?", "tls_server_name?", "path?"}},
+			"dns.strategy.set":       map[string]any{"params": []string{"strategy"}},
+			"dns.cache_capacity.set": map[string]any{"params": []string{"cache_capacity"}},
+			"dns.webkit_flush.set":   map[string]any{"params": []string{"flush_webkit_networking|enabled"}},
 			"tun.set":               map[string]any{"params": []string{"mtu?", "stack?", "fallback_address?"}},
 			"tun.exclude.add":       map[string]any{"params": []string{"cidrs"}},
 			"tun.exclude.remove":    map[string]any{"params": []string{"cidrs"}},
@@ -718,8 +720,10 @@ type mutateOpWire struct {
 	Port                  *int     `json:"port,omitempty"`
 	ResolverType          *string  `json:"type,omitempty"`
 	TLSServerName         *string  `json:"tls_server_name,omitempty"`
+	Path                  *string  `json:"path,omitempty"`
 	RouteExcludeCIDR      *string  `json:"route_exclude_cidr,omitempty"`
 	Strategy              *string  `json:"strategy,omitempty"`
+	CacheCapacity         *int     `json:"cache_capacity,omitempty"`
 	FlushWebKitNetworking *bool    `json:"flush_webkit_networking,omitempty"`
 	MTU                   *int     `json:"mtu,omitempty"`
 	Stack                 *string  `json:"stack,omitempty"`
@@ -752,8 +756,10 @@ func (m *mutateOpWire) UnmarshalJSON(data []byte) error {
 		Port                  *int                 `json:"port,omitempty"`
 		ResolverType          *string              `json:"type,omitempty"`
 		TLSServerName         *string              `json:"tls_server_name,omitempty"`
+		Path                  *string              `json:"path,omitempty"`
 		RouteExcludeCIDR      *string              `json:"route_exclude_cidr,omitempty"`
 		Strategy              *string              `json:"strategy,omitempty"`
+		CacheCapacity         *int                 `json:"cache_capacity,omitempty"`
 		FlushWebKitNetworking *bool                `json:"flush_webkit_networking,omitempty"`
 		MTU                   *int                 `json:"mtu,omitempty"`
 		Stack                 *string              `json:"stack,omitempty"`
@@ -793,8 +799,10 @@ func (m *mutateOpWire) UnmarshalJSON(data []byte) error {
 		Port:                  raw.Port,
 		ResolverType:          raw.ResolverType,
 		TLSServerName:         raw.TLSServerName,
+		Path:                  raw.Path,
 		RouteExcludeCIDR:      raw.RouteExcludeCIDR,
 		Strategy:              raw.Strategy,
+		CacheCapacity:         raw.CacheCapacity,
 		FlushWebKitNetworking: raw.FlushWebKitNetworking,
 		MTU:                   raw.MTU,
 		Stack:                 raw.Stack,
@@ -1345,22 +1353,23 @@ func acquireConfigMutationLock(configPath string) (func(), error) {
 }
 
 type mutatedSections struct {
-	catalog             bool
-	rules               bool
-	directProcesses bool
-	dnsDirect       bool
-	dnsProxy        bool
-	dnsStrategy     bool
-	dnsFlushWebKit  bool
-	tunMTU          bool
-	tunStack        bool
-	tunFallback     bool
-	tunExcludes     bool
+	catalog          bool
+	rules            bool
+	directProcesses  bool
+	dnsDirect        bool
+	dnsProxy         bool
+	dnsStrategy      bool
+	dnsCacheCapacity bool
+	dnsFlushWebKit   bool
+	tunMTU           bool
+	tunStack         bool
+	tunFallback      bool
+	tunExcludes      bool
 }
 
 func (m mutatedSections) needsDataPlaneReconcile() bool {
 	return m.catalog || m.rules || m.directProcesses ||
-		m.dnsDirect || m.dnsProxy || m.dnsStrategy || m.dnsFlushWebKit ||
+		m.dnsDirect || m.dnsProxy || m.dnsStrategy || m.dnsCacheCapacity || m.dnsFlushWebKit ||
 		m.tunMTU || m.tunStack || m.tunFallback || m.tunExcludes
 }
 
@@ -1425,7 +1434,7 @@ func patchConfigRawJSON(rawBytes []byte, candidate config.ProjectConfig, dirty m
 			root["routing"] = b
 		}
 	}
-	if dirty.dnsDirect || dirty.dnsProxy || dirty.dnsStrategy || dirty.dnsFlushWebKit {
+	if dirty.dnsDirect || dirty.dnsProxy || dirty.dnsStrategy || dirty.dnsCacheCapacity || dirty.dnsFlushWebKit {
 		dnsObj := map[string]json.RawMessage{}
 		if existing, ok := root["dns"]; ok && len(bytes.TrimSpace(existing)) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
 			if err := json.Unmarshal(existing, &dnsObj); err != nil {
@@ -1446,7 +1455,7 @@ func patchConfigRawJSON(rawBytes []byte, candidate config.ProjectConfig, dirty m
 		}
 		if dirty.dnsProxy {
 			pr := candidate.DNS.ProxyResolver
-			if pr.Type == "" && pr.Address == "" && pr.Port == 0 && pr.TLSServerName == "" {
+			if pr.Type == "" && pr.Address == "" && pr.Port == 0 && pr.TLSServerName == "" && pr.Path == "" {
 				delete(dnsObj, "proxy_resolver")
 			} else {
 				b, err := json.Marshal(pr)
@@ -1465,6 +1474,17 @@ func patchConfigRawJSON(rawBytes []byte, candidate config.ProjectConfig, dirty m
 					return nil, err
 				}
 				dnsObj["strategy"] = b
+			}
+		}
+		if dirty.dnsCacheCapacity {
+			if candidate.DNS.CacheCapacity == 0 {
+				delete(dnsObj, "cache_capacity")
+			} else {
+				b, err := json.Marshal(candidate.DNS.CacheCapacity)
+				if err != nil {
+					return nil, err
+				}
+				dnsObj["cache_capacity"] = b
 			}
 		}
 		if dirty.dnsFlushWebKit {
@@ -1838,12 +1858,13 @@ func applySingleMutationOp(cfg *config.ProjectConfig, op mutateOpWire, dirty *mu
 			if v == "auto" {
 				v = ""
 			}
-			prevPlain := prevType == "tcp" || prevType == "udp"
-			newPlain := v == "tcp" || v == "udp"
-			if op.Port == nil && prevPlain != newPlain {
-				if (newPlain && cfg.DNS.ProxyResolver.Port == config.DefaultProxyDNSTLSPort) || (!newPlain && cfg.DNS.ProxyResolver.Port == config.DefaultProxyDNSPlainPort) {
-					cfg.DNS.ProxyResolver.Port = 0
-				}
+			prevDefPort := defaultProxyPortForTypeCLI(prevType)
+			newDefPort := defaultProxyPortForTypeCLI(v)
+			if op.Port == nil && prevDefPort != newDefPort && cfg.DNS.ProxyResolver.Port == prevDefPort {
+				cfg.DNS.ProxyResolver.Port = 0
+			}
+			if op.Path == nil && v != "https" {
+				cfg.DNS.ProxyResolver.Path = ""
 			}
 			cfg.DNS.ProxyResolver.Type = v
 			changed = true
@@ -1864,8 +1885,12 @@ func applySingleMutationOp(cfg *config.ProjectConfig, op mutateOpWire, dirty *mu
 			cfg.DNS.ProxyResolver.TLSServerName = strings.TrimSpace(*op.TLSServerName)
 			changed = true
 		}
+		if op.Path != nil {
+			cfg.DNS.ProxyResolver.Path = strings.TrimSpace(*op.Path)
+			changed = true
+		}
 		if !changed {
-			return "", dsl.NewRefusal(dsl.RefusalInvalidDSL, "dns.proxy.set requires at least one of address, port, type, or tls_server_name")
+			return "", dsl.NewRefusal(dsl.RefusalInvalidDSL, "dns.proxy.set requires at least one of address, port, type, tls_server_name, or path")
 		}
 		dirty.dnsProxy = true
 		return "dns.proxy.set", nil
@@ -1881,6 +1906,17 @@ func applySingleMutationOp(cfg *config.ProjectConfig, op mutateOpWire, dirty *mu
 		cfg.DNS.Strategy = v
 		dirty.dnsStrategy = true
 		return fmt.Sprintf("dns.strategy.set(%s)", defaultIfEmpty(cfg.DNS.Strategy, "auto")), nil
+
+	case "dns.cache_capacity.set":
+		if op.CacheCapacity == nil {
+			return "", dsl.NewRefusal(dsl.RefusalInvalidDSL, "dns.cache_capacity.set requires cache_capacity field")
+		}
+		cfg.DNS.CacheCapacity = *op.CacheCapacity
+		dirty.dnsCacheCapacity = true
+		if cfg.DNS.CacheCapacity == 0 {
+			return "dns.cache_capacity.set(auto)", nil
+		}
+		return fmt.Sprintf("dns.cache_capacity.set(%d)", cfg.DNS.CacheCapacity), nil
 
 	case "dns.webkit_flush.set":
 		val := op.FlushWebKitNetworking
