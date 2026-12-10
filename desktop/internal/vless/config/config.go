@@ -460,6 +460,9 @@ func Load(path string) (ProjectConfig, error) {
 		DNS struct {
 			ProxyResolver json.RawMessage `json:"proxy_resolver"`
 		} `json:"dns"`
+		Render struct {
+			ProxyDNS json.RawMessage `json:"proxy_dns"`
+		} `json:"render"`
 		Servers map[string]struct {
 			Source struct {
 				Mode string `json:"mode"`
@@ -469,7 +472,7 @@ func Load(path string) (ProjectConfig, error) {
 	if err := json.Unmarshal(raw, &modes); err != nil {
 		return ProjectConfig{}, err
 	}
-	if hasRawJSONObject(modes.DNS.ProxyResolver) {
+	if hasRawJSONObject(modes.DNS.ProxyResolver) || hasRawJSONObject(modes.Render.ProxyDNS) {
 		cfg.DNS.ProxyResolver = ProxyDNSConfig{}
 	}
 	if strings.EqualFold(strings.TrimSpace(modes.Source.Mode), SourceModeAmnezia) {
@@ -1064,7 +1067,11 @@ func (c ProjectConfig) Effective(options SelectionOptions) (ProjectConfig, Effec
 	effective.Routing = mergeRoutingConfig(c.Routing, serverCfg.Routing)
 	effective.Engine = mergeEngineConfig(c.Engine, serverCfg.Engine)
 	effective.Singbox = mergeSingboxConfig(c.Singbox, serverCfg.Singbox)
-	effective.DNS = mergeDNSConfig(c.DNS, serverCfg.DNS)
+	baseDNS := c.DNS
+	if isEmptyProxyDNS(baseDNS.ProxyResolver) && c.Render != nil && !isEmptyProxyDNS(c.Render.ProxyDNS) {
+		baseDNS.ProxyResolver = c.Render.ProxyDNS
+	}
+	effective.DNS = mergeDNSConfig(baseDNS, serverCfg.DNS)
 	if (serverCfg.Engine != nil && normalizeEngineType(serverCfg.Engine.Type) == EngineOpenConnect) || strings.EqualFold(serverCfg.Source.Mode, SourceModeOpenConnect) {
 		effective.Engine = &EngineConfig{Type: EngineOpenConnect}
 		effective.Source = serverCfg.Source

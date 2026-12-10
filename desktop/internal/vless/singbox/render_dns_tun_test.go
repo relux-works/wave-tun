@@ -197,20 +197,23 @@ func TestRenderDeclarativeDirectDNSProxyDNSTUNAndProcesses(t *testing.T) {
 
 	t.Run("DoH (type=https) and dns.cache_capacity render cleanly across Xray, VLESS, and AWG backends", func(t *testing.T) {
 		for _, tc := range []struct {
-			name     string
-			port     int
-			wantPort float64
-			path     string
-			wantPath string
-			cacheCap int
-			xray     bool
+			name         string
+			port         int
+			wantPort     float64
+			path         string
+			wantPath     string
+			cacheCap     int
+			strategy     string
+			wantStrategy string
+			xray         bool
 		}{
-			{"xray default 443 and /dns-query with cache_capacity 4096", 0, 443, "", "/dns-query", 4096, true},
-			{"vless custom 8443 and /resolve with omitted cache_capacity", 8443, 8443, "/resolve", "/resolve", 0, false},
+			{"xray transport-only DoH default 443 and /dns-query preserving prefer_ipv4 and default cache", 0, 443, "", "/dns-query", 0, "", "prefer_ipv4", true},
+			{"xray default 443 and /dns-query with cache_capacity 4096", 0, 443, "", "/dns-query", 4096, "prefer_ipv4", "prefer_ipv4", true},
+			{"vless custom 8443 and /resolve with omitted cache_capacity", 8443, 8443, "/resolve", "/resolve", 0, "ipv4_only", "ipv4_only", false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				cfg := config.Default()
-				cfg.DNS.Strategy = "ipv4_only"
+				cfg.DNS.Strategy = tc.strategy
 				cfg.DNS.CacheCapacity = tc.cacheCap
 				cfg.DNS.ProxyResolver = config.ProxyDNSConfig{
 					Type:          "https",
@@ -245,6 +248,9 @@ func TestRenderDeclarativeDirectDNSProxyDNSTUNAndProcesses(t *testing.T) {
 					t.Fatal(err)
 				}
 				dnsObj := root["dns"].(map[string]any)
+				if dnsObj["strategy"] != tc.wantStrategy {
+					t.Fatalf("dns.strategy = %v, want %s", dnsObj["strategy"], tc.wantStrategy)
+				}
 				if tc.cacheCap > 0 {
 					if dnsObj["cache_capacity"] != float64(tc.cacheCap) {
 						t.Fatalf("dns.cache_capacity = %v, want %d", dnsObj["cache_capacity"], tc.cacheCap)
@@ -284,6 +290,21 @@ func TestRenderDeclarativeDirectDNSProxyDNSTUNAndProcesses(t *testing.T) {
 		badHost.DNS.DirectResolver.Address = "dns.example.invalid"
 		if _, err := RenderWithOptions(badHost, profile, RenderOptions{}); err == nil {
 			t.Fatal("expected RenderWithOptions to refuse hostname direct_resolver.address")
+		}
+
+		badDoHHost := config.Default()
+		badDoHHost.DNS.ProxyResolver = config.ProxyDNSConfig{Type: "https", Address: "dns.google", TLSServerName: "dns.google"}
+		if _, err := RenderWithOptions(badDoHHost, profile, RenderOptions{}); err == nil {
+			t.Fatal("expected RenderWithOptions to refuse bare hostname in https proxy_resolver.address")
+		}
+		if _, err := RenderXrayFrontendWithOptions(badDoHHost, profile, RenderOptions{}); err == nil {
+			t.Fatal("expected RenderXrayFrontendWithOptions to refuse bare hostname in https proxy_resolver.address")
+		}
+
+		badDoHLoopback := config.Default()
+		badDoHLoopback.DNS.ProxyResolver = config.ProxyDNSConfig{Type: "https", Address: "127.0.0.1", TLSServerName: "dns.google"}
+		if _, err := RenderWithOptions(badDoHLoopback, profile, RenderOptions{}); err == nil {
+			t.Fatal("expected RenderWithOptions to refuse loopback in https proxy_resolver.address")
 		}
 
 		badDoHSNI := config.Default()

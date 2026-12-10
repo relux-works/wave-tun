@@ -1851,8 +1851,22 @@ func applySingleMutationOp(cfg *config.ProjectConfig, op mutateOpWire, dirty *mu
 
 	case "dns.proxy.set":
 		changed := false
+		if strings.TrimSpace(cfg.DNS.ProxyResolver.Type) == "" &&
+			strings.TrimSpace(cfg.DNS.ProxyResolver.Address) == "" &&
+			cfg.DNS.ProxyResolver.Port == 0 &&
+			strings.TrimSpace(cfg.DNS.ProxyResolver.TLSServerName) == "" &&
+			strings.TrimSpace(cfg.DNS.ProxyResolver.Path) == "" &&
+			cfg.Render != nil {
+			cfg.DNS.ProxyResolver = cfg.Render.ProxyDNS
+		}
 		prevType := strings.ToLower(strings.TrimSpace(cfg.DNS.ProxyResolver.Type))
-		prevAddr := strings.TrimSpace(cfg.DNS.ProxyResolver.Address)
+		prevEffAddr := strings.TrimSpace(cfg.DNS.ProxyResolver.Address)
+		if prevEffAddr == "" {
+			prevEffAddr = config.DefaultProxyDNSAddress
+		}
+		if addr, err := netip.ParseAddr(prevEffAddr); err == nil && addr.Zone() == "" {
+			prevEffAddr = addr.Unmap().String()
+		}
 		if op.ResolverType != nil {
 			v := strings.ToLower(strings.TrimSpace(*op.ResolverType))
 			if v == "auto" {
@@ -1860,7 +1874,7 @@ func applySingleMutationOp(cfg *config.ProjectConfig, op mutateOpWire, dirty *mu
 			}
 			prevDefPort := defaultProxyPortForTypeCLI(prevType)
 			newDefPort := defaultProxyPortForTypeCLI(v)
-			if op.Port == nil && prevDefPort != newDefPort && cfg.DNS.ProxyResolver.Port == prevDefPort {
+			if op.Port == nil && prevDefPort != newDefPort {
 				cfg.DNS.ProxyResolver.Port = 0
 			}
 			if op.Path == nil && v != "https" {
@@ -1871,8 +1885,17 @@ func applySingleMutationOp(cfg *config.ProjectConfig, op mutateOpWire, dirty *mu
 		}
 		if op.Address != nil {
 			v := strings.TrimSpace(*op.Address)
-			if op.TLSServerName == nil && v != prevAddr && cfg.DNS.ProxyResolver.TLSServerName == config.DefaultProxyDNSTLSServerName {
-				cfg.DNS.ProxyResolver.TLSServerName = ""
+			normV := v
+			if addr, err := netip.ParseAddr(v); err == nil && addr.Zone() == "" {
+				normV = addr.Unmap().String()
+			}
+			if normV != prevEffAddr {
+				if op.TLSServerName == nil {
+					cfg.DNS.ProxyResolver.TLSServerName = ""
+				}
+				if op.Path == nil {
+					cfg.DNS.ProxyResolver.Path = ""
+				}
 			}
 			cfg.DNS.ProxyResolver.Address = v
 			changed = true

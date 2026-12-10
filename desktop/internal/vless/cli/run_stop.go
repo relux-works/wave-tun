@@ -1367,6 +1367,10 @@ func proxyDNSProbeTarget(cfg config.ProjectConfig, engine string) string {
 		if port <= 0 {
 			port = 53
 		}
+	case "https":
+		if port <= 0 {
+			port = config.DefaultProxyDNSHTTPSPort
+		}
 	case "tls":
 		if port <= 0 {
 			port = 853

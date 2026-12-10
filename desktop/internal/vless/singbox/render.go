@@ -251,6 +251,9 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 	if err := config.ValidateDirectResolver(directResolver); err != nil {
 		return nil, err
 	}
+	if err := config.ValidateProxyResolverAddress(proxyResolver.Address, "dns.proxy_resolver.address"); err != nil {
+		return nil, err
+	}
 
 	if backend.Outbound == nil {
 		return nil, fmt.Errorf("proxy outbound is required")

@@ -508,6 +508,9 @@ func DecodeWithDefaults(raw []byte, resolvedPath string) (ProjectConfig, error) 
 		DNS struct {
 			ProxyResolver json.RawMessage `json:"proxy_resolver"`
 		} `json:"dns"`
+		Render struct {
+			ProxyDNS json.RawMessage `json:"proxy_dns"`
+		} `json:"render"`
 		Servers map[string]struct {
 			Source struct {
 				Mode string `json:"mode"`
@@ -517,7 +520,7 @@ func DecodeWithDefaults(raw []byte, resolvedPath string) (ProjectConfig, error) 
 	if err := json.Unmarshal(raw, &modes); err != nil {
 		return ProjectConfig{}, err
 	}
-	if hasRawJSONObject(modes.DNS.ProxyResolver) {
+	if hasRawJSONObject(modes.DNS.ProxyResolver) || hasRawJSONObject(modes.Render.ProxyDNS) {
 		cfg.DNS.ProxyResolver = ProxyDNSConfig{}
 	}
 	if strings.EqualFold(strings.TrimSpace(modes.Source.Mode), SourceModeAmnezia) {

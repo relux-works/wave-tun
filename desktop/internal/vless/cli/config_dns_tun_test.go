@@ -373,4 +373,80 @@ func TestConfiguratorDNSHTTPSAndCacheCapacity(t *testing.T) {
 	if got := cfg.ProxyResolver(); got.Type != "tls" || got.Port != 853 || got.Path != "" {
 		t.Fatalf("ProxyResolver after switch back to tls = %+v, want tls:853 empty path", got)
 	}
+
+	// 4. Provider switch guardrails: switching IP from non-default provider (8.8.4.4/dns.google) to 9.9.9.9
+	// without --tls-server-name MUST refuse (never leak dns.google), and bare hostnames MUST be refused.
+	code, _, errOut = run("config", "dns", "proxy", "set",
+		"--type", "https", "--address", "8.8.4.4", "--tls-server-name", "dns.google", "--path", "/resolve",
+		"--config", cfgPath, "--no-apply")
+	if code != 0 {
+		t.Fatalf("seed 8.8.4.4 DoH failed: code=%d stderr=%s", code, errOut)
+	}
+	snapshot, err = os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"switch from non-default IP to 9.9.9.9 without SNI must not inherit dns.google", []string{"config", "dns", "proxy", "set", "--address", "9.9.9.9", "--config", cfgPath, "--no-apply", "--json"}},
+		{"https with bare hostname address refused", []string{"config", "dns", "proxy", "set", "--type", "https", "--address", "dns.google", "--tls-server-name", "dns.google", "--config", cfgPath, "--no-apply", "--json"}},
+	} {
+		code, out, errOut = run(tc.args...)
+		if code == 0 || (!strings.Contains(out, string(dsl.RefusalInvalidDSL)) && !strings.Contains(errOut, string(dsl.RefusalInvalidDSL))) {
+			t.Fatalf("%s expected %s: code=%d stdout=%s stderr=%s", tc.name, dsl.RefusalInvalidDSL, code, out, errOut)
+		}
+		after, rerr := os.ReadFile(cfgPath)
+		if rerr != nil || !bytes.Equal(snapshot, after) {
+			t.Fatalf("%s mutated config on refusal", tc.name)
+		}
+	}
+
+	// Switching from 8.8.4.4 (/resolve, dns.google) to 1.1.1.1 clears stale SNI and custom path cleanly.
+	code, _, errOut = run("config", "dns", "proxy", "set", "--address", "1.1.1.1", "--config", cfgPath, "--no-apply")
+	if code != 0 {
+		t.Fatalf("switch to 1.1.1.1 failed: code=%d stderr=%s", code, errOut)
+	}
+	cfg, err = config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load() after switch to 1.1.1.1 error: %v", err)
+	}
+	if got := cfg.ProxyResolver(); got.Type != "https" || got.Address != "1.1.1.1" || got.Port != 443 || got.TLSServerName != config.DefaultProxyDNSTLSServerName || got.Path != config.DefaultProxyDNSHTTPSPath {
+		t.Fatalf("ProxyResolver after switch to 1.1.1.1 = %+v, want https 1.1.1.1:443 /dns-query cloudflare-dns.com", got)
+	}
+
+	// 5. Legacy render.proxy_dns CLI transition: switching to https drops port 853 and preserves provider IP/SNI.
+	legacyPath := cfgPath + ".legacy.json"
+	legacyJSON := `{
+  "source": {"mode": "proxy", "url": "https://example.invalid/sub"},
+  "render": {
+    "proxy_dns": {"address": "8.8.4.4", "port": 853, "tls_server_name": "dns.google"}
+  }
+}
+`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = run("config", "dns", "proxy", "set", "--type", "https", "--config", legacyPath, "--no-apply", "--json")
+	if code != 0 {
+		t.Fatalf("legacy render.proxy_dns switch to https failed: code=%d stdout=%s stderr=%s", code, out, errOut)
+	}
+	legacyCfg, err := config.Load(legacyPath)
+	if err != nil {
+		t.Fatalf("config.Load(legacy) error: %v", err)
+	}
+	if got := legacyCfg.ProxyResolver(); got.Type != "https" || got.Address != "8.8.4.4" || got.Port != 443 || got.TLSServerName != "dns.google" || got.Path != "/dns-query" {
+		t.Fatalf("legacy CLI switch to https = %+v, want https 8.8.4.4:443 /dns-query dns.google", got)
+	}
+
+	// 6. Verify proxyDNSProbeTarget uses port 443 for https even under AWG engine.
+	awgDoH := config.Default()
+	awgDoH.DNS.ProxyResolver = config.ProxyDNSConfig{Type: "https", Address: "8.8.4.4", TLSServerName: "dns.google"}
+	if target := proxyDNSProbeTarget(awgDoH, config.EngineAWG); target != "8.8.4.4:443" {
+		t.Fatalf("proxyDNSProbeTarget(AWG, https) = %q, want 8.8.4.4:443", target)
+	}
+	if target := proxyDNSProbeTarget(awgDoH, config.EngineXray); target != "8.8.4.4:443" {
+		t.Fatalf("proxyDNSProbeTarget(Xray, https) = %q, want 8.8.4.4:443", target)
+	}
 }

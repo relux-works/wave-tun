@@ -596,6 +596,12 @@ func TestProxyDNSHTTPSAndCacheCapacityValidationAndMerging(t *testing.T) {
 			mutate func(*ProjectConfig)
 		}{
 			{
+				name: "https bare hostname address refused even with valid tls_server_name",
+				mutate: func(c *ProjectConfig) {
+					c.DNS.ProxyResolver = ProxyDNSConfig{Type: "https", Address: "dns.google", TLSServerName: "dns.google"}
+				},
+			},
+			{
 				name: "https custom IP missing tls_server_name",
 				mutate: func(c *ProjectConfig) {
 					c.DNS.ProxyResolver = ProxyDNSConfig{Type: "https", Address: "8.8.4.4"}
@@ -683,6 +689,141 @@ func TestProxyDNSHTTPSAndCacheCapacityValidationAndMerging(t *testing.T) {
 					t.Fatalf("%s: got err=%v, want %s", tc.name, err, dsl.RefusalInvalidDSL)
 				}
 			})
+		}
+	})
+
+	t.Run("server/profile tls-to-https and provider IP overrides never inherit port 853, previous SNI, or previous path", func(t *testing.T) {
+		// 1. Root has tls 1.1.1.1:853 cloudflare-dns.com; server switches to https 8.8.4.4 without SNI -> refused.
+		cfgMissingSNI := Default()
+		cfgMissingSNI.Source = SourceConfig{}
+		cfgMissingSNI.DNS.ProxyResolver = ProxyDNSConfig{
+			Type:          "tls",
+			Address:       "1.1.1.1",
+			Port:          853,
+			TLSServerName: "cloudflare-dns.com",
+		}
+		cfgMissingSNI.Servers = map[string]ServerConfig{
+			"egress": {
+				Source: SourceConfig{Mode: SourceModeProxy, URL: "https://example.invalid/sub"},
+				Engine: &EngineConfig{Type: EngineXray},
+				DNS: &DNSConfig{
+					ProxyResolver: ProxyDNSConfig{
+						Type:    "https",
+						Address: "8.8.4.4",
+					},
+				},
+			},
+		}
+		cfgMissingSNI.Current = &CurrentConfig{Server: "egress"}
+		if err := cfgMissingSNI.Validate(); !dsl.IsRefusal(err, dsl.RefusalInvalidDSL) {
+			t.Fatalf("expected refusal_invalid_dsl when server override switches IP without new SNI, got %v", err)
+		}
+
+		// 2. Adding tls_server_name=dns.google (omitting port) resolves to 443 (never 853) and /dns-query.
+		// Profile override switching back to 1.1.1.1 clears dns.google and server's custom /resolve path.
+		cfgValid := cfgMissingSNI
+		cfgValid.Servers = map[string]ServerConfig{
+			"egress": {
+				Source: SourceConfig{Mode: SourceModeProxy, URL: "https://example.invalid/sub"},
+				Engine: &EngineConfig{Type: EngineXray},
+				DNS: &DNSConfig{
+					ProxyResolver: ProxyDNSConfig{
+						Type:          "https",
+						Address:       "8.8.4.4",
+						TLSServerName: "dns.google",
+						Path:          "/resolve",
+					},
+				},
+				Profiles: map[string]ProfileConfig{
+					"google": {Selector: "US"},
+					"cf": {
+						Selector: "EU",
+						DNS: &DNSConfig{
+							ProxyResolver: ProxyDNSConfig{Address: "1.1.1.1"},
+						},
+					},
+				},
+			},
+		}
+		cfgValid.Current = &CurrentConfig{Server: "egress", Profile: "google"}
+		if err := cfgValid.Validate(); err != nil {
+			t.Fatalf("Validate() DoH provider switch error: %v", err)
+		}
+		gotGoogle := cfgValid.ProxyResolver()
+		if gotGoogle.Type != "https" || gotGoogle.Address != "8.8.4.4" || gotGoogle.Port != 443 || gotGoogle.TLSServerName != "dns.google" || gotGoogle.Path != "/resolve" {
+			t.Fatalf("effective google DoH ProxyResolver = %+v, want https 8.8.4.4:443 /resolve dns.google", gotGoogle)
+		}
+		effCF, _, err := cfgValid.Effective(SelectionOptions{Server: "egress", Profile: "cf"})
+		if err != nil {
+			t.Fatalf("Effective(cf) error: %v", err)
+		}
+		gotCF := effCF.ProxyResolver()
+		if gotCF.Type != "https" || gotCF.Address != "1.1.1.1" || gotCF.Port != 443 || gotCF.TLSServerName != DefaultProxyDNSTLSServerName || gotCF.Path != DefaultProxyDNSHTTPSPath {
+			t.Fatalf("effective cf DoH ProxyResolver = %+v, want https 1.1.1.1:443 /dns-query cloudflare-dns.com", gotCF)
+		}
+	})
+
+	t.Run("legacy render.proxy_dns loads cleanly and server overrides never leak port 853 or stale SNI", func(t *testing.T) {
+		rawLegacy := []byte(`{
+			"source": {"mode": "proxy", "url": "https://example.invalid/sub"},
+			"render": {
+				"proxy_dns": {"address": "8.8.4.4", "port": 853, "tls_server_name": "dns.google"}
+			}
+		}`)
+		loaded, err := ValidateRawForPath(rawLegacy, "configs/local.json", false)
+		if err != nil {
+			t.Fatalf("ValidateRawForPath(legacy render.proxy_dns) error: %v", err)
+		}
+		if got := loaded.ProxyResolver(); got.Address != "8.8.4.4" || got.Port != 853 || got.TLSServerName != "dns.google" {
+			t.Fatalf("legacy render.proxy_dns ProxyResolver = %+v, want 8.8.4.4:853 dns.google", got)
+		}
+
+		rawLegacySwitch := []byte(`{
+			"render": {
+				"proxy_dns": {"address": "8.8.4.4", "port": 853, "tls_server_name": "dns.google"}
+			},
+			"servers": {
+				"egress": {
+					"source": {"mode": "proxy", "url": "https://example.invalid/sub"},
+					"engine": {"type": "xray"},
+					"dns": {"proxy_resolver": {"type": "https"}}
+				}
+			},
+			"current": {"server": "egress"}
+		}`)
+		loadedSwitch, err := ValidateRawForPath(rawLegacySwitch, "configs/local.json", false)
+		if err != nil {
+			t.Fatalf("ValidateRawForPath(legacy render.proxy_dns + server https) error: %v", err)
+		}
+		if got := loadedSwitch.ProxyResolver(); got.Type != "https" || got.Address != "8.8.4.4" || got.Port != 443 || got.TLSServerName != "dns.google" || got.Path != "/dns-query" {
+			t.Fatalf("legacy + server https ProxyResolver = %+v, want https 8.8.4.4:443 /dns-query dns.google", got)
+		}
+
+		rawLegacyBadIPSwitch := []byte(`{
+			"render": {
+				"proxy_dns": {"address": "8.8.4.4", "port": 853, "tls_server_name": "dns.google"}
+			},
+			"servers": {
+				"egress": {
+					"source": {"mode": "proxy", "url": "https://example.invalid/sub"},
+					"engine": {"type": "xray"},
+					"dns": {"proxy_resolver": {"type": "https", "address": "9.9.9.9"}}
+				}
+			},
+			"current": {"server": "egress"}
+		}`)
+		if _, err := ValidateRawForPath(rawLegacyBadIPSwitch, "configs/local.json", false); !dsl.IsRefusal(err, dsl.RefusalInvalidDSL) {
+			t.Fatalf("expected refusal_invalid_dsl when legacy render.proxy_dns + server switches IP without SNI, got %v", err)
+		}
+
+		rawLegacyHostname := []byte(`{
+			"source": {"mode": "proxy", "url": "https://example.invalid/sub"},
+			"render": {
+				"proxy_dns": {"type": "https", "address": "dns.google", "tls_server_name": "dns.google"}
+			}
+		}`)
+		if _, err := ValidateRawForPath(rawLegacyHostname, "configs/local.json", false); !dsl.IsRefusal(err, dsl.RefusalInvalidDSL) {
+			t.Fatalf("expected refusal_invalid_dsl for legacy render.proxy_dns hostname address, got %v", err)
 		}
 	})
 }

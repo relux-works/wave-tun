@@ -62,6 +62,43 @@ func defaultProxyPortForType(typ string) int {
 	}
 }
 
+func isEmptyProxyDNS(p ProxyDNSConfig) bool {
+	return strings.TrimSpace(p.Type) == "" &&
+		strings.TrimSpace(p.Address) == "" &&
+		p.Port == 0 &&
+		strings.TrimSpace(p.TLSServerName) == "" &&
+		strings.TrimSpace(p.Path) == ""
+}
+
+func canonicalIPOrTrim(raw string) string {
+	s := strings.TrimSpace(raw)
+	if addr, err := netip.ParseAddr(s); err == nil && addr.Zone() == "" {
+		return addr.Unmap().String()
+	}
+	return s
+}
+
+// ValidateProxyResolverAddress enforces that dns.proxy_resolver.address is a
+// usable IP literal (never a hostname, loopback, unspecified, multicast, or
+// zoned IPv6) so neither TUN DNS handoff nor DoH/DoT dialing can recurse
+// through the TUN for resolver bootstrap.
+func ValidateProxyResolverAddress(rawAddr, fieldPath string) error {
+	addrStr := strings.TrimSpace(rawAddr)
+	pAddr, err := netip.ParseAddr(addrStr)
+	if err != nil || pAddr.Zone() != "" {
+		return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
+			fmt.Sprintf("%s %q must be a valid IP literal (hostnames cannot bootstrap dns-proxy without TUN recursion)", fieldPath, rawAddr)),
+			fieldPath)
+	}
+	unmapped := pAddr.Unmap()
+	if unmapped.IsLoopback() || unmapped.IsUnspecified() || unmapped.IsMulticast() {
+		return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
+			fmt.Sprintf("%s %q must not be loopback, unspecified, or multicast", fieldPath, rawAddr)),
+			fieldPath)
+	}
+	return nil
+}
+
 // ValidateProxyDNSPath checks that a DoH request path is a clean absolute URL
 // path without whitespace, control characters, query strings, fragments, or
 // traversal segments.
@@ -108,7 +145,7 @@ func mergeDNSConfig(base DNSConfig, override *DNSConfig) DNSConfig {
 	}
 
 	prevProxyType := strings.ToLower(strings.TrimSpace(result.ProxyResolver.Type))
-	prevProxyAddr := strings.TrimSpace(result.ProxyResolver.Address)
+	prevProxyAddr := canonicalIPOrTrim(firstNonEmpty(result.ProxyResolver.Address, DefaultProxyDNSAddress))
 	if v := strings.TrimSpace(override.ProxyResolver.Type); v != "" {
 		newType := strings.ToLower(v)
 		if defaultProxyPortForType(newType) != defaultProxyPortForType(prevProxyType) && override.ProxyResolver.Port == 0 {
@@ -121,9 +158,15 @@ func mergeDNSConfig(base DNSConfig, override *DNSConfig) DNSConfig {
 		result.ProxyResolver.Type = v
 	}
 	if v := strings.TrimSpace(override.ProxyResolver.Address); v != "" {
-		if v != prevProxyAddr && strings.TrimSpace(override.ProxyResolver.TLSServerName) == "" {
-			// Do not inherit a mismatched SNI from another resolver IP.
-			result.ProxyResolver.TLSServerName = ""
+		if canonicalIPOrTrim(v) != prevProxyAddr {
+			if strings.TrimSpace(override.ProxyResolver.TLSServerName) == "" {
+				// Do not inherit a mismatched SNI from another resolver IP.
+				result.ProxyResolver.TLSServerName = ""
+			}
+			if strings.TrimSpace(override.ProxyResolver.Path) == "" {
+				// Do not inherit a provider-specific DoH path across resolver IPs.
+				result.ProxyResolver.Path = ""
+			}
 		}
 		result.ProxyResolver.Address = v
 	}
@@ -441,17 +484,8 @@ func validateDNSBlock(dnsCfg DNSConfig, pathPrefix string, partial bool) error {
 			pathPrefix+".proxy_resolver.type")
 	}
 	if rawProxyAddr := strings.TrimSpace(dnsCfg.ProxyResolver.Address); rawProxyAddr != "" {
-		pAddr, err := netip.ParseAddr(rawProxyAddr)
-		if err != nil || pAddr.Zone() != "" {
-			return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
-				fmt.Sprintf("%s.proxy_resolver.address %q must be a valid IP literal", pathPrefix, dnsCfg.ProxyResolver.Address)),
-				pathPrefix+".proxy_resolver.address")
-		}
-		unmapped := pAddr.Unmap()
-		if unmapped.IsLoopback() || unmapped.IsUnspecified() || unmapped.IsMulticast() {
-			return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
-				fmt.Sprintf("%s.proxy_resolver.address %q must not be loopback, unspecified, or multicast", pathPrefix, dnsCfg.ProxyResolver.Address)),
-				pathPrefix+".proxy_resolver.address")
+		if err := ValidateProxyResolverAddress(dnsCfg.ProxyResolver.Address, pathPrefix+".proxy_resolver.address"); err != nil {
+			return err
 		}
 	}
 	if dnsCfg.ProxyResolver.Port != 0 && (dnsCfg.ProxyResolver.Port < 1 || dnsCfg.ProxyResolver.Port > 65535) {
@@ -500,13 +534,17 @@ func validateDirectProcessNames(names []string, pathPrefix string) error {
 // validateAllScopedDNSAndProcesses checks raw server-level and profile-level
 // DNS/process overrides so profile overrides can never shadow an invalid server block.
 func (c ProjectConfig) validateAllScopedDNSAndProcesses() error {
+	baseDNS := c.DNS
+	if isEmptyProxyDNS(baseDNS.ProxyResolver) && c.Render != nil && !isEmptyProxyDNS(c.Render.ProxyDNS) {
+		baseDNS.ProxyResolver = c.Render.ProxyDNS
+	}
 	for serverName, server := range c.Servers {
 		srvPrefix := "servers." + serverName
 		if server.DNS != nil {
 			if err := validateDNSBlock(*server.DNS, srvPrefix+".dns", true); err != nil {
 				return err
 			}
-			mergedSrv := mergeDNSConfig(c.DNS, server.DNS)
+			mergedSrv := mergeDNSConfig(baseDNS, server.DNS)
 			if err := validateDNSBlock(mergedSrv, srvPrefix+".dns", false); err != nil {
 				return err
 			}
@@ -543,23 +581,21 @@ func (c ProjectConfig) validateDirectDNSAndTUN() error {
 		return err
 	}
 
-	// Validate resolved proxy_resolver IP literal, port, path, and TLS SNI
+	// Validate resolved proxy_resolver type, IP literal, port, path, and TLS SNI
 	resolvedProxy := resolveProxyDNS(c.DNS.ProxyResolver)
-	if strings.TrimSpace(c.DNS.ProxyResolver.Address) == "" && strings.TrimSpace(c.DNS.ProxyResolver.Type) == "" && c.DNS.ProxyResolver.Port == 0 && strings.TrimSpace(c.DNS.ProxyResolver.TLSServerName) == "" && strings.TrimSpace(c.DNS.ProxyResolver.Path) == "" && c.Render != nil {
+	if isEmptyProxyDNS(c.DNS.ProxyResolver) && c.Render != nil && !isEmptyProxyDNS(c.Render.ProxyDNS) {
 		resolvedProxy = resolveProxyDNS(c.Render.ProxyDNS)
 	}
-	proxyAddr, pErr := netip.ParseAddr(strings.TrimSpace(resolvedProxy.Address))
-	if pErr != nil || proxyAddr.Zone() != "" {
+	if resolvedProxy.Type != "" && !slices.Contains(allowedProxyDNSTypes, resolvedProxy.Type) {
 		return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
-			fmt.Sprintf("dns.proxy_resolver.address %q must be a valid IP literal", resolvedProxy.Address)),
-			"dns.proxy_resolver.address")
+			fmt.Sprintf("dns.proxy_resolver.type %q must be one of: %s", resolvedProxy.Type, strings.Join(allowedProxyDNSTypes, ", "))),
+			"dns.proxy_resolver.type")
 	}
+	if err := ValidateProxyResolverAddress(resolvedProxy.Address, "dns.proxy_resolver.address"); err != nil {
+		return err
+	}
+	proxyAddr, _ := netip.ParseAddr(strings.TrimSpace(resolvedProxy.Address))
 	proxyAddr = proxyAddr.Unmap()
-	if proxyAddr.IsLoopback() || proxyAddr.IsUnspecified() || proxyAddr.IsMulticast() {
-		return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
-			fmt.Sprintf("dns.proxy_resolver.address %q must not be loopback, unspecified, or multicast", resolvedProxy.Address)),
-			"dns.proxy_resolver.address")
-	}
 	if resolvedProxy.Port < 1 || resolvedProxy.Port > 65535 {
 		return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
 			fmt.Sprintf("dns.proxy_resolver.port %d must be between 1 and 65535", resolvedProxy.Port)),
