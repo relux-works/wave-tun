@@ -1,5 +1,5 @@
 {
-  "board_seq": 515,
+  "board_seq": 546,
   "edges": [
     {
       "kind": "supports",
@@ -124,8 +124,8 @@
       "entity_id": "ent_dq6nzmvyb4ro7477jr4o724z5i",
       "file": "specs/SPEC-003.md",
       "key": "SPEC-003",
-      "rev_id": "rev_yw5nmlcqnl5tth4wvxglo2p3yy",
-      "rev_no": 2,
+      "rev_id": "rev_3fb5hklhoiadwnl454y2rc2ftu",
+      "rev_no": 6,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-003: Composed Split-Horizon Routing, Loop-Free DNS, PAC, and SSH Transport Boundaries",
@@ -220,8 +220,8 @@
       "entity_id": "ent_4xsqq22ltwosxorzmm74zebjyu",
       "file": "specs/CONF-003.md",
       "key": "CONF-003",
-      "rev_id": "rev_mm324o743hsbustudgtbtiyv2i",
-      "rev_no": 1,
+      "rev_id": "rev_gidw45lfezyfitmiqwdiu5yova",
+      "rev_no": 4,
       "state": "accepted",
       "support_state": "supported",
       "title": "CONF-003: Composed Split-Horizon DNS, Loop-Free Direct Resolver, PAC Rewrite, and SSH Transport Conformance Suite",
