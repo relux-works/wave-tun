@@ -441,6 +441,7 @@ type runOptions struct {
 	pacURL              string
 	pacScript           string
 	pacRewrites         []openconnectcfg.PACRewriteRule
+	pacSplitFastPath    *bool
 	dryRun              bool
 }
 
@@ -542,6 +543,7 @@ func (a *App) parseRunOptions(name string, args []string) (runOptions, int, erro
 	defaultSelection := cfg.DefaultSelection()
 	resolvedServer := firstNonEmpty(selectionOptions.ServerURL, defaultSelection.ServerURL)
 	resolvedProfile := firstNonEmpty(selectionOptions.Profile, defaultSelection.Profile)
+	resolvedProfileKey := resolvedProfile
 	if selectionOptions.ServerURL != "" {
 		if cfg.HasConfiguredServerProfiles(selectionOptions.ServerURL) {
 			resolvedSelection, resolveErr := cfg.ResolveRuntimeSelection(selectionOptions)
@@ -550,6 +552,7 @@ func (a *App) parseRunOptions(name string, args []string) (runOptions, int, erro
 			}
 			resolvedServer = resolvedSelection.ServerURL
 			resolvedProfile = resolvedSelection.Profile
+			resolvedProfileKey = firstNonEmpty(resolvedSelection.ProfileKey, resolvedSelection.Profile)
 		}
 	} else if selectionOptions.Profile != "" && resolvedServer != "" {
 		if cfg.HasConfiguredServerProfiles(resolvedServer) {
@@ -562,6 +565,7 @@ func (a *App) parseRunOptions(name string, args []string) (runOptions, int, erro
 			}
 			resolvedServer = resolvedSelection.ServerURL
 			resolvedProfile = resolvedSelection.Profile
+			resolvedProfileKey = firstNonEmpty(resolvedSelection.ProfileKey, resolvedSelection.Profile)
 		}
 	} else if resolvedServer != "" && cfg.HasConfiguredServerProfiles(resolvedServer) {
 		resolvedSelection, resolveErr := cfg.ResolveRuntimeSelection(openconnectcfg.SelectionOptions{
@@ -573,6 +577,7 @@ func (a *App) parseRunOptions(name string, args []string) (runOptions, int, erro
 		}
 		resolvedServer = resolvedSelection.ServerURL
 		resolvedProfile = resolvedSelection.Profile
+		resolvedProfileKey = firstNonEmpty(resolvedSelection.ProfileKey, resolvedSelection.Profile)
 	}
 	effectiveServer := resolvedServer
 	if effectiveServer == "" && resolvedProfile != "" {
@@ -620,8 +625,8 @@ func (a *App) parseRunOptions(name string, args []string) (runOptions, int, erro
 	if err != nil {
 		return runOptions{}, 1, err
 	}
-	resolvedSplitInclude := cfg.EffectiveSplitInclude(effectiveServer, resolvedProfile)
-	resolvedMode := firstNonEmpty(*mode, cfg.EffectiveMode(effectiveServer, resolvedProfile), openconnect.ConnectModeFull)
+	resolvedSplitInclude := cfg.EffectiveSplitInclude(effectiveServer, resolvedProfileKey)
+	resolvedMode := firstNonEmpty(*mode, cfg.EffectiveMode(effectiveServer, resolvedProfileKey), openconnect.ConnectModeFull)
 	resolvedBypassSuffixes := resolveSplitIncludeBypassSuffixes(
 		resolvedMode,
 		resolvedSplitInclude,
@@ -635,7 +640,8 @@ func (a *App) parseRunOptions(name string, args []string) (runOptions, int, erro
 		resolvedBypassSuffixes,
 	)
 	resolvedVPNNameservers := resolveSplitIncludeNameservers(resolvedMode, resolvedSplitInclude)
-	resolvedPACURL, resolvedPACScript, err := resolvePAC(cfg.EffectivePAC(effectiveServer, resolvedProfile))
+	effectivePAC := cfg.EffectivePAC(effectiveServer, resolvedProfileKey)
+	resolvedPACURL, resolvedPACScript, err := resolvePAC(effectivePAC)
 	if err != nil {
 		return runOptions{}, 1, err
 	}
@@ -664,7 +670,8 @@ func (a *App) parseRunOptions(name string, args []string) (runOptions, int, erro
 		includeRoutes:       resolvedRoutes,
 		pacURL:              resolvedPACURL,
 		pacScript:           resolvedPACScript,
-		pacRewrites:         cfg.EffectivePAC(effectiveServer, resolvedProfile).Rewrites,
+		pacRewrites:         effectivePAC.Rewrites,
+		pacSplitFastPath:    effectivePAC.SplitFastPath,
 		dryRun:              *dryRun,
 	}, 0, nil
 }
@@ -692,20 +699,21 @@ func (a *App) executeRun(options runOptions, reconnect bool, commandName string)
 
 	homeDir, _ := os.UserHomeDir()
 	result, err := openconnect.Connect(openconnect.ConnectOptions{
-		Server:         options.server,
-		Protocol:       options.protocol,
-		CSD:            options.csd,
-		AuthDriver:     options.authDriver,
-		Profile:        options.profile,
-		Auth:           options.auth,
-		Mode:           options.mode,
-		IncludeRoutes:  options.includeRoutes,
-		VPNDomains:     options.vpnDomains,
-		BypassSuffixes: options.bypassSuffixes,
-		VPNNameservers: options.vpnNameservers,
-		PACURL:         options.pacURL,
-		PACScript:      options.pacScript,
-		PACRewrites:    options.pacRewrites,
+		Server:           options.server,
+		Protocol:         options.protocol,
+		CSD:              options.csd,
+		AuthDriver:       options.authDriver,
+		Profile:          options.profile,
+		Auth:             options.auth,
+		Mode:             options.mode,
+		IncludeRoutes:    options.includeRoutes,
+		VPNDomains:       options.vpnDomains,
+		BypassSuffixes:   options.bypassSuffixes,
+		VPNNameservers:   options.vpnNameservers,
+		PACURL:           options.pacURL,
+		PACScript:        options.pacScript,
+		PACRewrites:      options.pacRewrites,
+		PACSplitFastPath: options.pacSplitFastPath,
 		Credentials: openconnect.Credentials{
 			Username:       options.username,
 			Password:       options.password,
@@ -746,7 +754,7 @@ func (a *App) executeRun(options runOptions, reconnect bool, commandName string)
 		fmt.Fprintf(a.stdout, "second_factor_mode: %s\n", options.secondFactorMode)
 	}
 	if options.pacURL != "" {
-		fmt.Fprintf(a.stdout, "pac: %s\n", options.pacURL)
+		fmt.Fprintf(a.stdout, "pac: %s\n", openconnect.RedactPACURL(options.pacURL))
 	} else if options.pacScript != "" {
 		fmt.Fprintf(a.stdout, "pac: local script (%d bytes) served on loopback\n", len(options.pacScript))
 	}
@@ -1377,38 +1385,7 @@ const pacScriptFileLimit = 1 << 20
 // resolvePAC turns the effective "pac" config into either a URL the system
 // fetches itself or a PAC body that the connect wrapper serves on loopback.
 func resolvePAC(cfg openconnectcfg.PACConfig) (string, string, error) {
-	if err := cfg.Validate(); err != nil {
-		return "", "", err
-	}
-	switch {
-	case strings.TrimSpace(cfg.URL) != "":
-		return strings.TrimSpace(cfg.URL), "", nil
-	case strings.TrimSpace(cfg.File) != "":
-		info, err := os.Stat(cfg.File)
-		if err != nil {
-			return "", "", fmt.Errorf("pac: file: %w", err)
-		}
-		if !info.Mode().IsRegular() {
-			return "", "", fmt.Errorf("pac: file %s is not a regular file", cfg.File)
-		}
-		if info.Size() > pacScriptFileLimit {
-			return "", "", fmt.Errorf("pac: file %s is %d bytes, limit is %d", cfg.File, info.Size(), pacScriptFileLimit)
-		}
-		raw, err := os.ReadFile(cfg.File)
-		if err != nil {
-			return "", "", fmt.Errorf("pac: file: %w", err)
-		}
-		if strings.TrimSpace(string(raw)) == "" {
-			return "", "", fmt.Errorf("pac: file %s is empty", cfg.File)
-		}
-		return "", string(raw), nil
-	case strings.TrimSpace(cfg.Script) != "":
-		if len(cfg.Script) > pacScriptFileLimit {
-			return "", "", fmt.Errorf("pac: script is %d bytes, limit is %d", len(cfg.Script), pacScriptFileLimit)
-		}
-		return "", cfg.Script, nil
-	}
-	return "", "", nil
+	return openconnect.ResolvePAC(cfg)
 }
 
 func (a *App) runPACServe(args []string) int {

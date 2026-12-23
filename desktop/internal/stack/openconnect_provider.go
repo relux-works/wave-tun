@@ -172,7 +172,7 @@ func (p *OpenConnectProvider) Prepare(ctx context.Context, spec MemberSpec, peer
 	auth := cfg.EffectiveAuth(sel.ServerURL)
 	options := openconnect.ConnectOptions{Server: sel.ServerURL, Protocol: cfg.EffectiveProtocol(sel.ServerURL), CSD: cfg.EffectiveCSD(sel.ServerURL), Profile: sel.Profile, Auth: authMode, Mode: mode, CacheDir: openconnect.ResolveCacheDir(cfg.CacheDir), SuppressReconcile: true,
 		IncludeRoutes: split.Routes, VPNDomains: split.VPNDomains, BypassSuffixes: split.BypassSuffixes, VPNNameservers: split.Nameservers,
-		PACURL: pac.URL, PACScript: script, PACRewrites: pac.Rewrites, ProgressWriter: p.ProgressWriter,
+		PACURL: pac.URL, PACScript: script, PACRewrites: pac.Rewrites, PACSplitFastPath: pac.SplitFastPath, ProgressWriter: p.ProgressWriter,
 		ClientMimicry:       openconnect.ClientMimicry{UserAgent: mimic.UserAgent, Version: mimic.Version, OS: mimic.OS, DeviceID: mimic.DeviceID, LocalHostname: mimic.LocalHostname, AuthMethods: mimic.AuthMethods, HTTPHeaders: mimic.HTTPHeaders},
 		AuthFallbackServers: cfg.EffectiveAuthFallbackServers(sel.ServerURL)}
 	if auth.Driver != nil {

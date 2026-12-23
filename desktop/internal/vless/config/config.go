@@ -2422,6 +2422,10 @@ func cloneOpenConnectServerConfig(value *OpenConnectServerConfig) *OpenConnectSe
 	if value.PAC != nil {
 		pac := *value.PAC
 		pac.Rewrites = append([]openconnectcfg.PACRewriteRule(nil), pac.Rewrites...)
+		if pac.SplitFastPath != nil {
+			v := *pac.SplitFastPath
+			pac.SplitFastPath = &v
+		}
 		cp.PAC = &pac
 	}
 	if value.SplitInclude != nil {

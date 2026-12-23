@@ -128,6 +128,7 @@ type ConnectOptions struct {
 	PACURL              string
 	PACScript           string
 	PACRewrites         []openconnectcfg.PACRewriteRule
+	PACSplitFastPath    *bool
 	SuppressReconcile   bool
 	Credentials         Credentials
 	ClientMimicry       ClientMimicry
@@ -316,7 +317,10 @@ func Connect(options ConnectOptions) (ConnectResult, error) {
 	if err != nil {
 		return ConnectResult{}, err
 	}
-	pacSpec, err := pacSpecForConnect(options)
+	pacOpts := options
+	pacOpts.Server = server
+	pacOpts.Mode = mode
+	pacSpec, err := pacSpecForConnect(pacOpts)
 	if err != nil {
 		return ConnectResult{}, err
 	}

@@ -74,10 +74,11 @@ type VPNConfig struct {
 // File and Script are served to the system from a loopback HTTP listener.
 // An empty object (or no "pac" key) leaves the system proxy settings untouched.
 type PACConfig struct {
-	URL      string           `json:"url,omitempty"`
-	File     string           `json:"file,omitempty"`
-	Script   string           `json:"script,omitempty"`
-	Rewrites []PACRewriteRule `json:"rewrites,omitempty"`
+	URL           string           `json:"url,omitempty"`
+	File          string           `json:"file,omitempty"`
+	Script        string           `json:"script,omitempty"`
+	Rewrites      []PACRewriteRule `json:"rewrites,omitempty"`
+	SplitFastPath *bool            `json:"split_fast_path,omitempty"`
 }
 
 type PACRewriteRule struct {
@@ -542,14 +543,22 @@ func (c Config) EffectiveSplitInclude(server string, profile string) SplitInclud
 	result := mergeSplitIncludeOverride(SplitIncludeConfig{}, c.SplitInclude)
 	server = strings.TrimSpace(server)
 	profile = strings.TrimSpace(profile)
+	matchedKey, resolvedName := "", ""
 	if _, override, _, ok, _ := c.resolveServerConfig(server); ok {
 		result = mergeSplitIncludeOverride(result, override.SplitInclude)
-		if _, profileOverride, _, ok, _ := resolveProfileConfig(override, profile); ok {
+		if key, profileOverride, name, ok, _ := resolveProfileConfig(override, profile); ok {
+			matchedKey, resolvedName = key, name
 			result = mergeSplitIncludeOverride(result, profileOverride.SplitInclude)
 		}
 	}
-	if override, ok := c.Profiles[profile]; ok {
-		result = mergeSplitIncludeOverride(result, override.SplitInclude)
+	for _, candidate := range []string{matchedKey, resolvedName, profile} {
+		if candidate == "" {
+			continue
+		}
+		if override, ok := c.Profiles[candidate]; ok {
+			result = mergeSplitIncludeOverride(result, override.SplitInclude)
+			break
+		}
 	}
 	return result
 }
@@ -568,14 +577,24 @@ func (c Config) EffectivePAC(server string, profile string) PACConfig {
 	pick(c.PAC)
 	server = strings.TrimSpace(server)
 	profile = strings.TrimSpace(profile)
+	matchedKey, resolvedName := "", ""
 	if _, override, _, ok, _ := c.resolveServerConfig(server); ok {
 		pick(override.PAC)
-		if _, profileOverride, _, ok, _ := resolveProfileConfig(override, profile); ok {
+		if key, profileOverride, name, ok, _ := resolveProfileConfig(override, profile); ok {
+			matchedKey, resolvedName = key, name
 			pick(profileOverride.PAC)
 		}
 	}
-	if override, ok := c.Profiles[profile]; ok {
-		pick(override.PAC)
+	// Resolve top-level profile overrides deterministically across alias key,
+	// native profile name, and caller selector so CLI and stack paths agree.
+	for _, candidate := range []string{matchedKey, resolvedName, profile} {
+		if candidate == "" {
+			continue
+		}
+		if override, ok := c.Profiles[candidate]; ok {
+			pick(override.PAC)
+			break
+		}
 	}
 	return result
 }
@@ -604,7 +623,7 @@ func (p PACConfig) Validate() error {
 	if url := strings.TrimSpace(p.URL); url != "" {
 		parsed, err := neturl.Parse(url)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			return fmt.Errorf("pac: url must be an absolute http or https URL, got %q", url)
+			return errors.New("pac: url must be an absolute http or https URL")
 		}
 		if strings.ContainsAny(url, "\n\r\t") {
 			return errors.New("pac: url must not contain control characters")
