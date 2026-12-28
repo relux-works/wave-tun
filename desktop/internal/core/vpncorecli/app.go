@@ -329,7 +329,7 @@ func (a *App) runDaemon(args []string) int {
 }
 
 func (a *App) printUsage() {
-	fmt.Fprintln(a.stdout, "vpn-core manages the shared privileged VPN daemon used by openconnect-tun and vless-tun.")
+	fmt.Fprintln(a.stdout, "vpn-core manages the shared privileged VPN daemon used by wave-tun and openconnect-tun.")
 	fmt.Fprintln(a.stdout)
 	fmt.Fprintln(a.stdout, "Usage:")
 	fmt.Fprintln(a.stdout, "  vpn-core install-digest")

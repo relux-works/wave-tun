@@ -61,6 +61,10 @@ func ResolveVPNBinary() (string, error) {
 }
 
 func DetectState() (State, string, error) {
+	return DetectStateContext(context.Background())
+}
+
+func DetectStateContext(parent context.Context) (State, string, error) {
 	vpnBinary, err := ResolveVPNBinary()
 	if err != nil {
 		return StateUnknown, "", err
@@ -68,8 +72,10 @@ func DetectState() (State, string, error) {
 	if vpnBinary == "" {
 		return StateNotInstalled, "", nil
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, cmdTimeout)
 	defer cancel()
 
 	out, err := runCommand(ctx, vpnBinary, "state")

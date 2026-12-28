@@ -539,7 +539,7 @@ func TestStartReportsAvailableProfilesWhenConfigAliasSelectorMissesAfterRefresh(
 		"available profiles:",
 		"provider-b-nl",
 		`update config: servers.provider-b.profiles.nl.selector`,
-		"or run: vless-tun list provider-b",
+		"or run: wave-tun list provider-b",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("stderr = %q, want %q", got, want)

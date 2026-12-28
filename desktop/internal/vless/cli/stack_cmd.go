@@ -137,6 +137,10 @@ func (a *App) buildStackCoordinator(cfg config.ProjectConfig, path string, refre
 				if !live.Active && live.Status != "stale" && live.SessionID == "" && live.PID == 0 {
 					return live, nil
 				}
+				// Never stop a different profile (active or stale) sharing this server's cache.
+				if spec.Profile != "" && live.Spec.Profile != "" && live.Spec.Profile != spec.Profile {
+					return stack.MemberState{Spec: spec, Status: "inactive"}, nil
+				}
 				current, state, err := stopCurrentSessionFunc(effective.CacheDir, effective.LaunchOrDefault(), force, timeout)
 				m := stackTUNState(spec, current, state, err != nil)
 				return m, err
@@ -184,7 +188,12 @@ func (a *App) buildStackCoordinator(cfg config.ProjectConfig, path string, refre
 		}
 		configured = append(configured, stack.MemberSpec{Selector: selector, Server: name, Profile: profile, Kind: kind, Role: role})
 	}
-	return stack.NewCoordinator(stack.CoordinatorOptions{Providers: providers, Resolve: resolver, Configured: configured, StatePath: filepath.Join(cfg.CacheDir, "active-stack.json")}), nil
+	return stack.NewCoordinator(stack.CoordinatorOptions{
+		Providers:  providers,
+		Resolve:    resolver,
+		Configured: configured,
+		StatePath:  filepath.Join(cfg.CacheDir, "active-stack.json"),
+	}), nil
 }
 
 type stackTUNPrepared struct {
@@ -262,12 +271,12 @@ func stackTUNStatus(ctx context.Context, cfg config.ProjectConfig, spec stack.Me
 	if err != nil {
 		return stackTUNState(spec, current, state, false), err
 	}
-	if current != nil && active {
+	if current != nil {
 		if current.ResolvedServer != "" && current.ResolvedServer != spec.Server {
 			return stackTUNState(spec, nil, "inactive", false), nil
 		}
-		// All aliases of one server share its cache. Recover the live alias rather
-		// than treating the current config's default alias as the running member.
+		// All aliases of one server share its cache. Recover the recorded alias
+		// rather than treating the current config's default alias as this member.
 		if current.ResolvedAlias != "" {
 			spec.Profile = current.ResolvedAlias
 			spec.Selector = spec.Server + "/" + spec.Profile
@@ -461,7 +470,7 @@ func (a *App) runStackMember(command string, args []string) int {
 	report, err = coordinator.Down(ctx, fs.Arg(0), stack.DownOptions{Force: *force, Timeout: *timeout})
 	if err == nil && report.State == stack.StateIdle {
 		if rerr := a.cleanupAfterIdle(ctx, *path); rerr != nil {
-			err = fmt.Errorf("restore host network state: %w", rerr)
+			err = stack.NewStopRefusal(fs.Arg(0), fmt.Errorf("restore host network state: %w", rerr))
 		}
 	}
 	return a.printStackResult(command, report, err)
@@ -555,14 +564,15 @@ func (a *App) maybeStackStop(path, server string, args []string, force bool, tim
 		return true, a.printStackResult("stop", report, err)
 	}
 	if selected == "" {
-		// Retain the legacy cache scan for sessions lacking a stack record.
+		// Retain the legacy cache scan for sessions lacking a stack record before
+		// final idle host-state restoration so untracked stale sessions are stopped first.
 		if _, err := stopConfiguredSessions(path, force, timeout); err != nil {
-			return true, a.printStackResult("stop", report, err)
+			return true, a.printStackResult("stop", report, stack.NewStopRefusal("", err))
 		}
 	}
 	if report.State == stack.StateIdle {
 		if err := a.cleanupAfterIdle(ctx, path); err != nil {
-			return true, a.printStackResult("stop", report, fmt.Errorf("restore host network state: %w", err))
+			return true, a.printStackResult("stop", report, stack.NewStopRefusal(selected, fmt.Errorf("restore host network state: %w", err)))
 		}
 	}
 	return true, a.printStackResult("stop", report, nil)

@@ -102,7 +102,7 @@ func TestCollectClaimsReportsVLESSLivenessError(t *testing.T) {
 	if len(got.Claims) != 1 || got.Claims[0].Liveness != LivenessUnknown {
 		t.Fatalf("claims = %#v, want one unknown VLESS claim", got.Claims)
 	}
-	if len(got.Issues) != 1 || !strings.Contains(got.Issues[0], "vless-tun session vless-error liveness") || !strings.Contains(got.Issues[0], "vless-tun status") {
+	if len(got.Issues) != 1 || !strings.Contains(got.Issues[0], "wave-tun session vless-error liveness") || !strings.Contains(got.Issues[0], "wave-tun status") {
 		t.Fatalf("issues = %v, want VLESS liveness issue with status guidance", got.Issues)
 	}
 }
@@ -192,16 +192,16 @@ func TestCollectClaimsIgnoresMissingSessionRecords(t *testing.T) {
 // This proves either engine's configuration load error yields an engine-specific issue and no claims.
 func TestCollectClaimsReportsConfigurationLoadErrors(t *testing.T) {
 	tests := []struct {
-		name   string
-		engine string
-		fail   func()
+		name       string
+		wantPrefix string
+		fail       func()
 	}{
-		{name: "vless", engine: EngineVLESS, fail: func() {
+		{name: "vless", wantPrefix: "wave-tun configuration", fail: func() {
 			loadVLESSConfig = func(string) (config.ProjectConfig, error) {
 				return config.ProjectConfig{}, errors.New("bad VLESS config")
 			}
 		}},
-		{name: "openconnect", engine: EngineOpenConnect, fail: func() {
+		{name: "openconnect", wantPrefix: "openconnect-tun configuration", fail: func() {
 			loadOpenConnectConfig = func(string) (openconnectcfg.Config, string, error) {
 				return openconnectcfg.Config{}, "", errors.New("bad OpenConnect config")
 			}
@@ -213,8 +213,8 @@ func TestCollectClaimsReportsConfigurationLoadErrors(t *testing.T) {
 			tc.fail()
 
 			got := CollectClaims()
-			if len(got.Claims) != 0 || len(got.Issues) != 1 || !strings.Contains(got.Issues[0], tc.engine+" configuration") {
-				t.Fatalf("collection = %#v, want one %s configuration issue and no claims", got, tc.engine)
+			if len(got.Claims) != 0 || len(got.Issues) != 1 || !strings.Contains(got.Issues[0], tc.wantPrefix) {
+				t.Fatalf("collection = %#v, want one %q issue and no claims", got, tc.wantPrefix)
 			}
 		})
 	}

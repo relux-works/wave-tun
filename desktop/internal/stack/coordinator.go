@@ -42,6 +42,7 @@ const (
 	ProviderUnavailable   RefusalCode = "PROVIDER_UNAVAILABLE"
 	ProviderPrepareFailed RefusalCode = "PROVIDER_PREPARE_FAILED"
 	ProviderStartFailed   RefusalCode = "PROVIDER_START_FAILED"
+	ProviderStopFailed    RefusalCode = "PROVIDER_STOP_FAILED"
 	ReadinessFailed       RefusalCode = "READINESS_FAILED"
 	RollbackFailed        RefusalCode = "ROLLBACK_FAILED"
 )
@@ -57,11 +58,20 @@ type StackError struct {
 }
 
 func (e *StackError) Error() string {
+	if e.Member == "" {
+		return fmt.Sprintf("%s (%s): %s", e.Code, e.Phase, e.Message)
+	}
 	return fmt.Sprintf("%s (%s, %s): %s", e.Code, e.Phase, e.Member, e.Message)
 }
 func (e *StackError) Unwrap() error { return e.Cause }
 func refusal(code RefusalCode, phase State, member string, err error) *StackError {
 	return &StackError{Code: code, Verdict: VerdictRefuse, Phase: phase, Member: member, Message: err.Error(), Cause: err}
+}
+
+// NewStopRefusal constructs a structured PROVIDER_STOP_FAILED refusal for
+// CLI-level teardown or host-state restoration failures outside the coordinator.
+func NewStopRefusal(member string, err error) *StackError {
+	return refusal(ProviderStopFailed, StateStopping, member, err)
 }
 
 type StartStackOptions struct {
@@ -296,6 +306,15 @@ func activeOnly(all []MemberState) []MemberState {
 	var out []MemberState
 	for _, m := range all {
 		if m.Active {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+func activeOrTracked(all []MemberState) []MemberState {
+	var out []MemberState
+	for _, m := range all {
+		if m.Active || m.Tracked {
 			out = append(out, m)
 		}
 	}
@@ -646,7 +665,7 @@ func (c *Coordinator) Up(ctx context.Context, selector string, opts UpOptions) (
 		if old != nil && spec.Role == "egress" {
 			stopped, err := c.providers[old.Spec.Kind].Stop(ctx, old.Spec, false, defaultTimeout(opts.Timeout))
 			if err != nil || stopped.Active {
-				return failedReport(refusal(ProviderStartFailed, StateStopping, old.Spec.Selector, errors.Join(err, errors.New("previous egress could not be stopped"))))
+				return failedReport(refusal(ProviderStopFailed, StateStopping, old.Spec.Selector, errors.Join(err, errors.New("previous egress could not be stopped"))))
 			}
 			prior = without(prior, old.Spec.Server)
 			replaced = true
@@ -763,7 +782,7 @@ func (c *Coordinator) Down(ctx context.Context, selector string, opts DownOption
 		}
 		all, err := c.inspectRequested(ctx, requested)
 		if err != nil {
-			return failedReport(refusal(ProviderUnavailable, StateStopping, selector, err))
+			return failedReport(refusal(ProviderStopFailed, StateStopping, selector, err))
 		}
 		active := activeOnly(all)
 		var target *MemberState
@@ -776,7 +795,7 @@ func (c *Coordinator) Down(ctx context.Context, selector string, opts DownOption
 		}
 		saved, savedErr := c.saved()
 		if savedErr != nil {
-			return failedReport(refusal(ProviderUnavailable, StateStopping, selector, savedErr))
+			return failedReport(refusal(ProviderStopFailed, StateStopping, selector, savedErr))
 		}
 		if target == nil {
 			if _, err := c.resolveSpec(ctx, selector); err != nil {
@@ -785,57 +804,81 @@ func (c *Coordinator) Down(ctx context.Context, selector string, opts DownOption
 			// Remove only matching inactive/reconnecting tracked records (respecting
 			// profile when specified) while preserving healthy & reconnecting siblings.
 			var kept []MemberState
-			removed := false
+			var removedMembers []MemberState
 			for _, m := range saved.Members {
 				if m.Spec.Server == parsed.Server && (selectedProfile == "" || m.Spec.Profile == "" || m.Spec.Profile == selectedProfile) {
-					removed = true
+					removedMembers = append(removedMembers, m)
 					continue
 				}
 				kept = append(kept, m)
 			}
-			if removed {
-				if saveErr := c.save(kept); saveErr != nil {
-					return failedReport(refusal(ProviderStartFailed, StateStopping, selector, saveErr))
+			for _, dead := range removedMembers {
+				// Never stop a server currently held by a different active profile.
+				if slices.ContainsFunc(active, func(a MemberState) bool { return a.Spec.Server == dead.Spec.Server }) {
+					continue
+				}
+				if p := c.providers[dead.Spec.Kind]; p != nil {
+					stopped, stopErr := p.Stop(ctx, dead.Spec, opts.Force, defaultTimeout(opts.Timeout))
+					if stopErr != nil || stopped.Active {
+						return failedReport(refusal(ProviderStopFailed, StateStopping, selector, errors.Join(stopErr, errors.New("member did not stop"))))
+					}
+				}
+			}
+			if len(removedMembers) > 0 {
+				if slices.ContainsFunc(removedMembers, func(m MemberState) bool { return m.Spec.Role == "overlay" }) && len(active) > 0 {
+					peers, err := c.fragments(ctx, active)
+					if err != nil {
+						return failedReport(refusal(ProviderStopFailed, StateStopping, selector, err))
+					}
+					for i, m := range active {
+						if m.Spec.Role == "egress" {
+							updated, err := c.reconcile(ctx, m, peers)
+							if err != nil || !healthy(updated) {
+								return failedReport(refusal(ProviderStopFailed, StateStopping, m.Spec.Selector, errors.Join(err, errors.New("surviving egress not ready"))))
+							}
+							active[i] = updated
+						}
+					}
+				}
+				persisted := mergeActiveWithTrackedInactive(active, kept, parsed.Server)
+				if saveErr := c.save(persisted); saveErr != nil {
+					return failedReport(refusal(ProviderStopFailed, StateStopping, selector, saveErr))
 				}
 			}
 			merged := mergeActiveWithTrackedInactive(active, kept, parsed.Server)
 			state := stateFor(active)
 			if err := c.restoreHostStateIfIdle(ctx, state); err != nil {
-				return failedReport(refusal(ProviderStartFailed, StateStopping, selector, err))
+				return failedReport(refusal(ProviderStopFailed, StateStopping, selector, err))
 			}
 			return StackReport{Verdict: VerdictClose, State: state, Members: merged}, nil
 		}
 		stopped, err := c.providers[target.Spec.Kind].Stop(ctx, target.Spec, opts.Force, defaultTimeout(opts.Timeout))
 		if err != nil || stopped.Active {
-			return failedReport(refusal(ProviderStartFailed, StateStopping, selector, errors.Join(err, errors.New("member did not stop"))))
+			return failedReport(refusal(ProviderStopFailed, StateStopping, selector, errors.Join(err, errors.New("member did not stop"))))
 		}
 		remaining := without(active, target.Spec.Server)
-		persisted := mergeActiveWithTrackedInactive(remaining, saved.Members, target.Spec.Server)
-		if err := c.save(persisted); err != nil {
-			return failedReport(refusal(ProviderStartFailed, StateStopping, selector, err))
-		}
 		if target.Spec.Role == "overlay" {
 			peers, err := c.fragments(ctx, remaining)
 			if err != nil {
-				return failedReport(refusal(ProviderPrepareFailed, StateStopping, selector, err))
+				return failedReport(refusal(ProviderStopFailed, StateStopping, selector, err))
 			}
 			for i, m := range remaining {
 				if m.Spec.Role == "egress" {
 					updated, err := c.reconcile(ctx, m, peers)
 					if err != nil || !healthy(updated) {
-						return failedReport(refusal(ReadinessFailed, StateStopping, m.Spec.Selector, errors.Join(err, errors.New("surviving egress not ready"))))
+						return failedReport(refusal(ProviderStopFailed, StateStopping, m.Spec.Selector, errors.Join(err, errors.New("surviving egress not ready"))))
 					}
 					remaining[i] = updated
 				}
 			}
 		}
-		persisted = mergeActiveWithTrackedInactive(remaining, saved.Members, target.Spec.Server)
+		persisted := mergeActiveWithTrackedInactive(remaining, saved.Members, target.Spec.Server)
 		if err := c.save(persisted); err != nil {
-			return failedReport(refusal(ProviderStartFailed, StateStopping, selector, err))
+			return failedReport(refusal(ProviderStopFailed, StateStopping, selector, err))
 		}
 		state := stateFor(remaining)
 		if err := c.restoreHostStateIfIdle(ctx, state); err != nil {
-			return failedReport(refusal(ProviderStartFailed, StateStopping, selector, err))
+			return failedReport(refusal(ProviderStopFailed, StateStopping, selector, err))
 		}
 		return StackReport{Verdict: VerdictClose, State: state, Members: persisted, Transitions: []State{StateStopping, state}}, nil
 	})
@@ -861,17 +904,21 @@ func (c *Coordinator) StopStack(ctx context.Context, opts DownOptions) (StackRep
 	return c.transaction(ctx, func() (StackReport, error) {
 		all, err := c.inspect(ctx)
 		if err != nil {
-			return failedReport(refusal(ProviderUnavailable, StateStopping, "", err))
+			return failedReport(refusal(ProviderStopFailed, StateStopping, "", err))
 		}
-		remaining := activeOnly(all)
-		specs := specsOf(remaining)
+		targets := activeOrTracked(all)
+		remaining := append([]MemberState(nil), targets...)
+		specs := specsOf(targets)
 		orderSpecs(specs)
 		var failures []error
 		for i := len(specs) - 1; i >= 0; i-- {
 			s := specs[i]
 			m, err := c.providers[s.Kind].Stop(ctx, s, opts.Force, defaultTimeout(opts.Timeout))
 			if err != nil || m.Active {
-				failures = append(failures, fmt.Errorf("stop %s: %v", s.Selector, err))
+				if err == nil {
+					err = errors.New("member still active after stop")
+				}
+				failures = append(failures, fmt.Errorf("stop %s: %w", s.Selector, err))
 				continue
 			}
 			remaining = without(remaining, s.Server)
@@ -880,10 +927,10 @@ func (c *Coordinator) StopStack(ctx context.Context, opts DownOptions) (StackRep
 			failures = append(failures, err)
 		}
 		if len(failures) > 0 {
-			return failedReport(refusal(ProviderStartFailed, StateStopping, "", errors.Join(failures...)))
+			return failedReport(refusal(ProviderStopFailed, StateStopping, "", errors.Join(failures...)))
 		}
 		if err := c.restoreHostStateIfIdle(ctx, StateIdle); err != nil {
-			return failedReport(refusal(ProviderStartFailed, StateStopping, "", err))
+			return failedReport(refusal(ProviderStopFailed, StateStopping, "", err))
 		}
 		return StackReport{Verdict: VerdictClose, State: StateIdle, Members: remaining, Transitions: []State{StateStopping, StateIdle}}, nil
 	})
@@ -898,14 +945,12 @@ func (c *Coordinator) Status(ctx context.Context) (StackStatus, error) {
 
 func mergeActiveWithTrackedInactive(active, saved []MemberState, removedServer string) []MemberState {
 	seen := map[string]bool{}
-	if removedServer != "" {
-		seen[removedServer] = true
-	}
 	out := make([]MemberState, 0, len(active)+len(saved))
 	for _, m := range active {
-		if m.Spec.Server != removedServer {
-			out, seen[m.Spec.Server] = append(out, m), true
-		}
+		out, seen[m.Spec.Server] = append(out, m), true
+	}
+	if removedServer != "" {
+		seen[removedServer] = true
 	}
 	for _, m := range saved {
 		if seen[m.Spec.Server] {

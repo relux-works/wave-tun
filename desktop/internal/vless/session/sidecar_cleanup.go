@@ -116,7 +116,7 @@ const psStartLayout = "Mon Jan _2 15:04:05 2006"
 func orphanSidecarGuidance(target orphanSidecarTarget, process sidecarProcess) string {
 	pid := process.PID
 	head := fmt.Sprintf("leftover %s sidecar process: pid %d, config %s, command %s\n"+
-		"  it may belong to another vless-tun session that uses the same Xray config, or to another program\n",
+		"  it may belong to another wave-tun session that uses the same Xray config, or to another program\n",
 		target.Name, pid, target.ConfigPath, process.Command)
 	shown := process.Started.UTC().Format(psStartLayout)
 	return head + fmt.Sprintf("  started:   %s UTC (%s)\n"+

@@ -38,7 +38,7 @@ func (a *App) runDiagnoseTunnel(args []string) int {
 		return 2
 	}
 	if len(fs.Args()) > 0 {
-		fmt.Fprintf(a.stderr, "diagnose failed: unexpected argument %q; use `vless-tun diagnose config [server [profile]]` for config selection checks\n", fs.Args()[0])
+		fmt.Fprintf(a.stderr, "diagnose failed: unexpected argument %q; use `wave-tun diagnose config [server [profile]]` for config selection checks\n", fs.Args()[0])
 		return 2
 	}
 

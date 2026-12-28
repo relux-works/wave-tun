@@ -62,7 +62,7 @@ func (a *App) runHelperInstall(args []string) int {
 	if status.Compatibility != "" {
 		fmt.Fprintf(a.stdout, "compatibility: %s\n", status.Compatibility)
 	}
-	fmt.Fprintln(a.stdout, "future `openconnect-tun start` and `vless-tun run` runs will prefer the shared core automatically before falling back to sudo")
+	fmt.Fprintln(a.stdout, "future `openconnect-tun start` and `wave-tun run` runs will prefer the shared core automatically before falling back to sudo")
 	return 0
 }
 

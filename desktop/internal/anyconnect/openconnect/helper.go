@@ -1,11 +1,13 @@
 package openconnect
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
 	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
@@ -19,6 +21,7 @@ type CompletedRequestSnapshot = vpncore.CompletedRequestSnapshot
 
 var (
 	vpnCoreCleanupResolversOpenConnect = vpncore.CleanupResolvers
+	vpnCoreApplyNetRouteOpenConnect    = vpncore.ApplyNetRoute
 	vpnCoreStartOpenConnect            = vpncore.StartOpenConnect
 	vpnCoreSignalHandleOpenConnect     = vpncore.Signal
 	// Compatibility seams remain for existing client unit tests only. The
@@ -117,6 +120,16 @@ func defaultHelperConfigForSocket(socketPath string) PrivilegedHelperConfig {
 	return cfg
 }
 
+func defaultHelperConfigWithBudget(socketPath string, deadline time.Time, capDuration time.Duration) (PrivilegedHelperConfig, bool) {
+	rem := remainingBudget(deadline, capDuration)
+	if rem <= 0 {
+		return PrivilegedHelperConfig{}, false
+	}
+	cfg := defaultHelperConfigForSocket(socketPath)
+	cfg.Timeout = rem
+	return cfg, true
+}
+
 func currentLogPath(w io.Writer) string {
 	file, ok := w.(*os.File)
 	if !ok {
@@ -135,11 +148,23 @@ func renderPrivilegedHelperPlist(cfg PrivilegedHelperConfig, binaryPath string, 
 
 // A helper handle identifies a managed child even if a numeric PID is reused.
 func signalCurrentOpenConnectSession(current CurrentSession, signal, mode string) error {
+	return signalCurrentOpenConnectSessionWithDeadline(current, signal, mode, time.Time{})
+}
+
+func signalCurrentOpenConnectSessionWithDeadline(current CurrentSession, signal, mode string, deadline time.Time) error {
 	if current.PrivilegedMode == PrivilegedModeHelper && current.Handle != "" {
 		if signal == "-INT" {
 			signal = "-TERM"
 		}
-		_, err := vpnCoreSignalHandleOpenConnect(defaultHelperConfigForSocket(current.HelperSocketPath), current.Handle, signal)
+		cfg := defaultHelperConfigForSocket(current.HelperSocketPath)
+		if !deadline.IsZero() {
+			rem := remainingBudget(deadline, openConnectSignalCmdTimeout)
+			if rem <= 0 {
+				return context.DeadlineExceeded
+			}
+			cfg.Timeout = rem
+		}
+		_, err := vpnCoreSignalHandleOpenConnect(cfg, current.Handle, signal)
 		if err != nil {
 			alive, _, lookupErr := SessionAlive(current)
 			if lookupErr == nil && !alive {
@@ -148,6 +173,9 @@ func signalCurrentOpenConnectSession(current CurrentSession, signal, mode string
 			return errors.Join(err, lookupErr)
 		}
 		return nil
+	}
+	if !deadline.IsZero() && time.Until(deadline) <= 0 {
+		return context.DeadlineExceeded
 	}
 	return signalMatchingSession(current, signal, mode)
 }

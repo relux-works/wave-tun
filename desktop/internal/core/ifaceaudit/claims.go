@@ -46,7 +46,7 @@ func CollectClaims() ClaimCollection {
 func collectVLESSClaims(collection *ClaimCollection) {
 	configPath, err := resolveVLESSConfigPath("")
 	if err != nil {
-		collection.Issues = append(collection.Issues, fmt.Sprintf("vless-tun configuration path: %v", err))
+		collection.Issues = append(collection.Issues, fmt.Sprintf("wave-tun configuration path: %v", err))
 		return
 	}
 
@@ -54,7 +54,7 @@ func collectVLESSClaims(collection *ClaimCollection) {
 	if errors.Is(err, os.ErrNotExist) {
 		cfg = config.DefaultForPath(configPath)
 	} else if err != nil {
-		collection.Issues = append(collection.Issues, fmt.Sprintf("vless-tun configuration: %v; rerun vless-tun status", err))
+		collection.Issues = append(collection.Issues, fmt.Sprintf("wave-tun configuration: %v; rerun wave-tun status", err))
 		return
 	}
 
@@ -64,12 +64,12 @@ func collectVLESSClaims(collection *ClaimCollection) {
 			continue
 		}
 		if err != nil {
-			collection.Issues = append(collection.Issues, fmt.Sprintf("vless-tun session state in %s: %v; rerun vless-tun status", cacheDir, err))
+			collection.Issues = append(collection.Issues, fmt.Sprintf("wave-tun session state in %s: %v; rerun wave-tun status", cacheDir, err))
 			continue
 		}
 		interfaceName := strings.TrimSpace(current.InterfaceName)
 		if interfaceName == "" {
-			collection.Issues = append(collection.Issues, fmt.Sprintf("vless-tun session %s has no recorded interface name (started by an older vless-tun); its interface is listed as not ours until the session is restarted", current.ID))
+			collection.Issues = append(collection.Issues, fmt.Sprintf("wave-tun session %s has no recorded interface name (started by an older vless-tun); its interface is listed as not ours until the session is restarted", current.ID))
 			continue
 		}
 		alive, _, aliveErr := checkVLESSSessionAlive(current)
@@ -87,7 +87,7 @@ func collectVLESSClaims(collection *ClaimCollection) {
 		}
 		collection.Claims = append(collection.Claims, claim)
 		if aliveErr != nil {
-			collection.Issues = append(collection.Issues, fmt.Sprintf("vless-tun session %s liveness: %v; rerun vless-tun status", current.ID, aliveErr))
+			collection.Issues = append(collection.Issues, fmt.Sprintf("wave-tun session %s liveness: %v; rerun wave-tun status", current.ID, aliveErr))
 		}
 	}
 }

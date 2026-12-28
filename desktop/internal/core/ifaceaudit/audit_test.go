@@ -50,7 +50,7 @@ func TestClassifyUnknownVLESSLivenessAsUnverified(t *testing.T) {
 	if got.Class != ClassUnverified {
 		t.Fatalf("class = %q, want %q", got.Class, ClassUnverified)
 	}
-	if len(got.Advice) != 1 || got.Advice[0] != "vless-tun status" {
+	if len(got.Advice) != 1 || got.Advice[0] != "wave-tun status" {
 		t.Fatalf("advice = %v, want status-only guidance", got.Advice)
 	}
 	if strings.Contains(strings.Join(got.Advice, " "), "stop") {
@@ -67,7 +67,7 @@ func TestClassifyDeadClaimsAsUnverified(t *testing.T) {
 		advice       string
 		defaultRoute bool
 	}{
-		{name: "vless-interface-up", iface: liveVLESSInterface(), engine: EngineVLESS, advice: "vless-tun status", defaultRoute: true},
+		{name: "vless-interface-up", iface: liveVLESSInterface(), engine: EngineVLESS, advice: "wave-tun status", defaultRoute: true},
 		{name: "openconnect-interface-down", iface: Interface{Name: "utun5", IPv4: []string{"10.0.0.2/32"}}, engine: EngineOpenConnect, advice: "openconnect-tun status"},
 	}
 	for _, tc := range tests {

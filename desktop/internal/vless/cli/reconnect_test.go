@@ -210,7 +210,7 @@ func TestReconnectStopsThenStartsWhenPrepareSucceeds(t *testing.T) {
 	if strings.Join(h.events, ",") != "stop,start" {
 		t.Fatalf("session events = %v, want [stop start]", h.events)
 	}
-	if !strings.Contains(stdout.String(), "reconnected vless-tun session replacement") {
+	if !strings.Contains(stdout.String(), "reconnected wave-tun session replacement") {
 		t.Fatalf("stdout = %q, want replacement session id", stdout.String())
 	}
 }

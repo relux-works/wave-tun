@@ -2,6 +2,7 @@ package openconnect
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,25 +22,54 @@ import (
 	"time"
 
 	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/processidentity"
 )
 
 const (
-	sessionTimestampFormat = "20060102T150405Z"
-	logFilePrefix          = "openconnect-session-"
-	metadataFilePrefix     = "session-"
-	runtimeFileName        = "current-session.json"
-	orphanCleanupLogName   = "orphan-cleanup.log"
-	startupLockFileName    = "startup.lock"
+	sessionTimestampFormat          = "20060102T150405Z"
+	logFilePrefix                   = "openconnect-session-"
+	metadataFilePrefix              = "session-"
+	runtimeFileName                 = "current-session.json"
+	currentLockFileName             = "current.lock"
+	orphanCleanupLogName            = "orphan-cleanup.log"
+	startupLockFileName             = "startup.lock"
+	openConnectStopGraceDefault     = 3 * time.Second
+	openConnectStopGraceMax         = 4 * time.Second
+	openConnectStopTotalMax         = 12 * time.Second
+	openConnectStopCleanupWaitMax   = 3 * time.Second
+	openConnectStopKillWait         = 1500 * time.Millisecond
+	openConnectHelperKillWait       = 1500 * time.Millisecond
+	openConnectProbeCmdTimeout      = 2 * time.Second
+	openConnectSignalCmdTimeout     = 5 * time.Second
+	openConnectOrphanCleanupTimeout = 5 * time.Second
+	openConnectHelperPSStartLayout  = "Mon Jan _2 15:04:05 2006"
 )
 
-var cleanupOrphanedResolverStateOpenConnect = cleanupOrphanedResolverState
-var orphanedPACBackupPresentOpenConnect = orphanedPACBackupPresent
-var orphanCleanupNetworksetupOpenConnect = defaultNetworksetup
-var resolverDirOpenConnect = "/etc/resolver"
-var detectStateOpenConnect = DetectState
-var waitForSessionCleanupOpenConnect = waitForSessionCleanup
-var acquireStopCleanupLockOpenConnect = acquireOpenConnectStopCleanupLock
-var errOpenConnectStartupInProgress = errors.New("another openconnect startup is already in progress for this cache")
+var (
+	cleanupOrphanedResolverStateOpenConnect         = cleanupOrphanedResolverState
+	cleanupOrphanedResolverStateDeadlineOpenConnect = cleanupOrphanedResolverStateWithDeadline
+	orphanedPACBackupPresentOpenConnect             = orphanedPACBackupPresent
+	orphanCleanupNetworksetupOpenConnect            = defaultNetworksetup
+	resolverDirOpenConnect                          = "/etc/resolver"
+	detectStateOpenConnect                          = DetectState
+	waitForSessionCleanupOpenConnect                = waitForSessionCleanup
+	terminateSessionHelpersOpenConnect              = terminateSessionHelpers
+	sessionHelperProcsOpenConnect                   = sessionHelperProcs
+	helperProcessIdentityOpenConnect                = processidentity.Read
+	signalHelperProcessOpenConnect                  = syscall.Kill
+	dynamicStoreKeyExistsOpenConnect                = dynamicStoreKeyExists
+	execCommandContextOpenConnect                   = exec.CommandContext
+	acquireStopCleanupLockOpenConnect               = acquireOpenConnectStopCleanupLock
+	errOpenConnectStartupInProgress                 = errors.New("another openconnect startup is already in progress for this cache")
+	errHelperPermissionDenied                       = errors.New("permission denied terminating openconnect session helper")
+	openConnectHelperPSRowRE                        = regexp.MustCompile(`^\s*(\d+)\s+(\d+)\s+([A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})\s+(\S.*?)\s*$`)
+)
+
+type sessionHelperProc struct {
+	pid   int
+	comm  string
+	start time.Time
+}
 
 type CurrentSession struct {
 	Handle           string    `json:"handle,omitempty"`
@@ -246,33 +277,111 @@ func SessionOverlayDNS(current CurrentSession) *OverlayDNS {
 	}
 }
 
-func SaveCurrent(cacheDir string, current CurrentSession) error {
-	if err := os.MkdirAll(RuntimeDir(cacheDir), 0o755); err != nil {
+// withCurrentRecordLockOpenConnect serializes publication and conditional
+// removal of current-session.json without conflicting with startup.lock.
+// Lock order: Coordinator.mu -> active-stack.json.lock -> startup.lock -> current.lock.
+func withCurrentRecordLockOpenConnect(cacheDir string, fn func() error) error {
+	return withCurrentRecordLockOpenConnectTimeout(cacheDir, 5*time.Second, fn)
+}
+
+func withCurrentRecordLockOpenConnectTimeout(cacheDir string, timeout time.Duration, fn func() error) error {
+	runtimeDir := RuntimeDir(cacheDir)
+	if err := os.MkdirAll(runtimeDir, 0o755); err != nil {
 		return err
 	}
-	return saveJSON(CurrentPath(cacheDir), current)
-}
-
-func ClearCurrent(cacheDir string) error {
-	err := os.Remove(CurrentPath(cacheDir))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
-}
-
-func clearCurrentOpenConnectAttempt(cacheDir, attemptID string) error {
-	current, err := LoadCurrent(cacheDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+	lock, err := os.OpenFile(filepath.Join(runtimeDir, currentLockFileName), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
-	if current.ID != attemptID {
-		return nil
+	defer lock.Close()
+	if timeout <= 0 {
+		return context.DeadlineExceeded
 	}
-	return ClearCurrent(cacheDir)
+	deadline := time.Now().Add(timeout)
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			return fmt.Errorf("lock openconnect current-session record: %w", err)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting %s for openconnect current.lock", timeout)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	return fn()
+}
+
+func SaveCurrent(cacheDir string, current CurrentSession) error {
+	return withCurrentRecordLockOpenConnect(cacheDir, func() error {
+		return saveJSON(CurrentPath(cacheDir), current)
+	})
+}
+
+func ClearCurrent(cacheDir string) error {
+	return withCurrentRecordLockOpenConnect(cacheDir, func() error {
+		err := os.Remove(CurrentPath(cacheDir))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	})
+}
+
+// ClearCurrentIfInactive removes current-session.json under current.lock only
+// when it belongs to an inactive, non-connecting OpenConnect session.
+func ClearCurrentIfInactive(cacheDir string) error {
+	return withCurrentRecordLockOpenConnectTimeout(cacheDir, time.Second, func() error {
+		current, err := LoadCurrent(cacheDir)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !isOpenConnectSessionRecord(current) || current.Connecting {
+			return nil
+		}
+		alive, _, err := SessionAlive(current)
+		if err != nil || alive {
+			return err
+		}
+		if err := os.Remove(CurrentPath(cacheDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	})
+}
+
+func isOpenConnectSessionRecord(current CurrentSession) bool {
+	return current.Server != "" || current.Script != "" || strings.EqualFold(current.ProcessComm, "openconnect")
+}
+
+func clearCurrentOpenConnectAttempt(cacheDir, attemptID string) error {
+	return clearCurrentOpenConnectAttemptTimeout(cacheDir, attemptID, 5*time.Second)
+}
+
+func clearCurrentOpenConnectAttemptTimeout(cacheDir, attemptID string, timeout time.Duration) error {
+	return withCurrentRecordLockOpenConnectTimeout(cacheDir, timeout, func() error {
+		current, err := LoadCurrent(cacheDir)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if current.ID != attemptID {
+			return nil
+		}
+		err = os.Remove(CurrentPath(cacheDir))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	})
 }
 
 func wrapSessionError(action string, err error) error {
@@ -587,6 +696,14 @@ func StopWithoutReconcile(cacheDir string, timeout time.Duration) (CurrentSessio
 }
 
 func stopOpenConnect(cacheDir string, timeout time.Duration) (CurrentSession, string, error) {
+	totalBudget := timeout
+	if totalBudget <= 0 {
+		totalBudget = openConnectStopTotalMax
+	} else if totalBudget > openConnectStopTotalMax {
+		totalBudget = openConnectStopTotalMax
+	}
+	overallDeadline := time.Now().Add(totalBudget)
+
 	current, err := loadOpenConnectStopSession(cacheDir)
 	if err != nil {
 		return CurrentSession{}, "", err
@@ -617,19 +734,30 @@ func stopOpenConnect(cacheDir string, timeout time.Duration) (CurrentSession, st
 	}
 	if current.PID <= 0 {
 		if current.ID != "" {
-			if err := ClearCurrent(cacheDir); err != nil {
+			helperErr := terminateSessionHelpersOpenConnect(cacheDir, current, remainingBudget(overallDeadline, openConnectHelperKillWait))
+			if helperErr != nil && !errors.Is(helperErr, errHelperPermissionDenied) {
+				return CurrentSession{}, "", helperErr
+			}
+			routeErr := cleanupSessionProbeRoutes(cacheDir, current, overallDeadline)
+			if routeErr != nil {
+				return CurrentSession{}, "", errors.Join(routeErr, helperErr)
+			}
+			cleaned, pacVerified, cleanupErr := runOrphanCleanupForStop(cacheDir, current, overallDeadline)
+			if cleanupErr != nil {
+				return CurrentSession{}, "", errors.Join(cleanupErr, helperErr)
+			}
+			if err := verifySessionCleanupConverged(cacheDir, current, overallDeadline, pacVerified, helperErr, nil); err != nil {
 				return CurrentSession{}, "", err
 			}
-			cleaned, cleanupErr := cleanupOrphanedResolverStateOpenConnect(cacheDir)
-			if cleanupErr != nil {
-				return CurrentSession{}, "", cleanupErr
+			if err := clearCurrentOpenConnectAttemptTimeout(cacheDir, current.ID, remainingBudget(overallDeadline, time.Second)); err != nil {
+				return CurrentSession{}, "", err
 			}
 			if cleaned {
 				return current, "cleared_starting_cleaned", nil
 			}
 			return current, "cleared_starting", nil
 		}
-		cleaned, cleanupErr := cleanupOrphanedResolverStateOpenConnect(cacheDir)
+		cleaned, _, cleanupErr := runOrphanCleanupForStop(cacheDir, current, overallDeadline)
 		if cleanupErr != nil {
 			return CurrentSession{}, "", cleanupErr
 		}
@@ -639,12 +767,23 @@ func stopOpenConnect(cacheDir string, timeout time.Duration) (CurrentSession, st
 		return current, "none", nil
 	}
 	if !alive {
-		if err := ClearCurrent(cacheDir); err != nil {
+		helperErr := terminateSessionHelpersOpenConnect(cacheDir, current, remainingBudget(overallDeadline, openConnectHelperKillWait))
+		if helperErr != nil && !errors.Is(helperErr, errHelperPermissionDenied) {
+			return CurrentSession{}, "", helperErr
+		}
+		routeErr := cleanupSessionProbeRoutes(cacheDir, current, overallDeadline)
+		if routeErr != nil {
+			return CurrentSession{}, "", errors.Join(routeErr, helperErr)
+		}
+		cleaned, pacVerified, cleanupErr := runOrphanCleanupForStop(cacheDir, current, overallDeadline)
+		if cleanupErr != nil {
+			return CurrentSession{}, "", errors.Join(cleanupErr, helperErr)
+		}
+		if err := verifySessionCleanupConverged(cacheDir, current, overallDeadline, pacVerified, helperErr, nil); err != nil {
 			return CurrentSession{}, "", err
 		}
-		cleaned, cleanupErr := cleanupOrphanedResolverStateOpenConnect(cacheDir)
-		if cleanupErr != nil {
-			return CurrentSession{}, "", cleanupErr
+		if err := clearCurrentOpenConnectAttemptTimeout(cacheDir, current.ID, remainingBudget(overallDeadline, time.Second)); err != nil {
+			return CurrentSession{}, "", err
 		}
 		if cleaned {
 			return current, "stale_cleaned", nil
@@ -656,15 +795,29 @@ func stopOpenConnect(cacheDir string, timeout time.Duration) (CurrentSession, st
 	if privilegedMode == "" {
 		privilegedMode = PrivilegedModeAuto
 	}
-	if err := signalCurrentOpenConnectSession(current, "-INT", privilegedMode); err != nil {
+	helperManaged := privilegedMode == PrivilegedModeHelper && current.Handle != ""
+	if err := signalCurrentOpenConnectSessionWithDeadline(current, "-INT", privilegedMode, overallDeadline); err != nil {
 		return CurrentSession{}, "", fmt.Errorf("failed to stop openconnect pid %d: %w", current.PID, err)
 	}
 
-	grace := timeout
-	if grace <= 0 || grace > 3*time.Second {
-		grace = 3 * time.Second
+	// Reserve headroom inside totalBudget so grace never starves SIGKILL, helper
+	// termination, host cleanup, or postcondition verification.
+	grace := openConnectStopGraceDefault
+	if timeout > 0 {
+		grace = totalBudget / 3
+		if grace > openConnectStopGraceMax {
+			grace = openConnectStopGraceMax
+		}
 	}
-	termSent := false
+	if rem := time.Until(overallDeadline); rem <= 0 {
+		return current, "timeout", fmt.Errorf("timeout waiting for openconnect pid %d to stop: %w", current.PID, context.DeadlineExceeded)
+	} else if grace > rem {
+		grace = rem
+	}
+	// Helper mode maps -INT to -TERM on the managed process group immediately;
+	// sending a second -TERM mid-grace interrupts openconnect's waitpid on
+	// script-wrapper.sh (EINTR) and orphans disconnect cleanup.
+	termSent := helperManaged
 	killSent := false
 	termDeadline := time.Now().Add(grace / 2)
 	deadline := time.Now().Add(grace)
@@ -674,90 +827,470 @@ func stopOpenConnect(cacheDir string, timeout time.Duration) (CurrentSession, st
 			return CurrentSession{}, "", err
 		}
 		if !alive {
-			if err := waitForSessionCleanupOpenConnect(cacheDir, current, 2*time.Second); err != nil {
-				return CurrentSession{}, "", err
-			}
-			if current.ID != "" {
-				if err := ClearCurrent(cacheDir); err != nil {
-					return CurrentSession{}, "", err
-				}
-				return current, "stopped", nil
-			}
-			return current, "stopped_untracked", nil
+			return finishStoppedOpenConnectSession(cacheDir, current, privilegedMode, totalBudget, overallDeadline, false)
 		}
 		if !termSent && time.Now().After(termDeadline) {
-			if err := signalCurrentOpenConnectSession(current, "-TERM", privilegedMode); err != nil {
+			if err := signalCurrentOpenConnectSessionWithDeadline(current, "-TERM", privilegedMode, overallDeadline); err != nil {
 				return CurrentSession{}, "", err
 			}
 			termSent = true
 		}
-		time.Sleep(150 * time.Millisecond)
+		sleep := 150 * time.Millisecond
+		if remaining := time.Until(deadline); remaining > 0 && remaining < sleep {
+			sleep = remaining
+		}
+		time.Sleep(sleep)
 	}
 
 	if !killSent {
-		if err := signalCurrentOpenConnectSession(current, "-KILL", privilegedMode); err != nil {
+		if err := signalCurrentOpenConnectSessionWithDeadline(current, "-KILL", privilegedMode, overallDeadline); err != nil {
 			return CurrentSession{}, "", err
 		}
 		killSent = true
 	}
-	finalDeadline := time.Now().Add(1500 * time.Millisecond)
+	killWait := remainingBudget(overallDeadline, openConnectStopKillWait)
+	if killWait <= 0 {
+		alive, _, err := SessionAlive(current)
+		if err != nil {
+			return CurrentSession{}, "", err
+		}
+		if !alive {
+			return finishStoppedOpenConnectSession(cacheDir, current, privilegedMode, totalBudget, overallDeadline, true)
+		}
+		return current, "timeout", fmt.Errorf("timeout waiting for openconnect pid %d to stop: %w", current.PID, context.DeadlineExceeded)
+	}
+	finalDeadline := time.Now().Add(killWait)
 	for time.Now().Before(finalDeadline) {
 		alive, _, err := SessionAlive(current)
 		if err != nil {
 			return CurrentSession{}, "", err
 		}
 		if !alive {
-			_ = waitForSessionCleanupOpenConnect(cacheDir, current, time.Until(finalDeadline))
-			if _, cerr := cleanupOrphanedResolverStateOpenConnect(cacheDir); cerr != nil {
-				return CurrentSession{}, "", cerr
-			}
-			if helperAvailable(DefaultPrivilegedHelperConfig()) {
-				if cerr := vpnCoreCleanupResolversOpenConnect(DefaultPrivilegedHelperConfig()); cerr != nil {
-					return CurrentSession{}, "", cerr
-				}
-			}
-			if current.ID != "" {
-				if err := ClearCurrent(cacheDir); err != nil {
-					return CurrentSession{}, "", err
-				}
-				return current, "stopped_forced", nil
-			}
-			return current, "stopped_untracked_forced", nil
+			return finishStoppedOpenConnectSession(cacheDir, current, privilegedMode, totalBudget, overallDeadline, true)
 		}
-		time.Sleep(150 * time.Millisecond)
+		sleep := 150 * time.Millisecond
+		if remaining := time.Until(finalDeadline); remaining > 0 && remaining < sleep {
+			sleep = remaining
+		}
+		time.Sleep(sleep)
 	}
 
 	return current, "timeout", fmt.Errorf("timeout waiting for openconnect pid %d to stop", current.PID)
+}
+
+func remainingBudget(deadline time.Time, capDuration time.Duration) time.Duration {
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return 0
+	}
+	if capDuration > 0 && rem > capDuration {
+		return capDuration
+	}
+	return rem
+}
+
+func runOrphanCleanupForStop(cacheDir string, current CurrentSession, overallDeadline time.Time) (bool, bool, error) {
+	if isDefaultOrphanCleanup() {
+		rem := remainingBudget(overallDeadline, openConnectOrphanCleanupTimeout)
+		if rem <= 0 {
+			return false, false, context.DeadlineExceeded
+		}
+		return cleanupOrphanedResolverStateDeadlineOpenConnect(cacheDir, rem, strings.TrimSpace(current.PAC) != "")
+	}
+	cleaned, err := cleanupOrphanedResolverStateOpenConnect(cacheDir)
+	return cleaned, cleaned && err == nil, err
+}
+
+func isDefaultOrphanCleanup() bool {
+	return fmt.Sprintf("%p", cleanupOrphanedResolverStateOpenConnect) == fmt.Sprintf("%p", cleanupOrphanedResolverState)
+}
+
+func verifySessionCleanupConverged(cacheDir string, current CurrentSession, overallDeadline time.Time, pacVerified bool, helperErr, waitErr error) error {
+	if current.ID == "" {
+		return nil
+	}
+	verifyBudget := remainingBudget(overallDeadline, openConnectProbeCmdTimeout)
+	if verifyBudget <= 0 {
+		return errors.Join(waitErr, helperErr, context.DeadlineExceeded)
+	}
+	verifyCtx, verifyCancel := context.WithTimeout(context.Background(), verifyBudget)
+	stillPending, checkErr := sessionCleanupPendingWithPAC(verifyCtx, cacheDir, current, !pacVerified)
+	verifyCancel()
+	if checkErr != nil {
+		return errors.Join(checkErr, helperErr)
+	}
+	if stillPending || orphanedResolverArtifactsPresent(cacheDir) {
+		return errors.Join(waitErr, helperErr, fmt.Errorf("openconnect session %s cleanup artifacts still pending after escalation", current.ID))
+	}
+	return nil
+}
+
+func finishStoppedOpenConnectSession(cacheDir string, current CurrentSession, privilegedMode string, totalBudget time.Duration, overallDeadline time.Time, forced bool) (CurrentSession, string, error) {
+	// Allocate at most 1/3 of remaining deadline to the initial cleanup wait so
+	// a stalled helper never starves SIGTERM->SIGKILL escalation, fallback cleanup,
+	// or postcondition verification within the single overallDeadline.
+	_ = totalBudget
+	rem := time.Until(overallDeadline)
+	if rem <= 0 {
+		return CurrentSession{}, "", context.DeadlineExceeded
+	}
+	maxWait := openConnectStopCleanupWaitMax
+	if forced {
+		maxWait = openConnectStopKillWait
+	}
+	availForWait := rem / 3
+	if availForWait > maxWait {
+		availForWait = maxWait
+	}
+	waitErr := waitForSessionCleanupOpenConnect(cacheDir, current, availForWait)
+	if !forced && waitErr == nil {
+		if current.ID != "" {
+			if err := clearCurrentOpenConnectAttemptTimeout(cacheDir, current.ID, remainingBudget(overallDeadline, time.Second)); err != nil {
+				return CurrentSession{}, "", err
+			}
+			return current, "stopped", nil
+		}
+		return current, "stopped_untracked", nil
+	}
+
+	// OpenConnect has exited, either via SIGKILL or with disconnect cleanup still
+	// pending/stalled. Escalate any lingering session helper process and converge
+	// host resolver/PAC/route/scutil state deterministically within the shared deadline.
+	helperCap := openConnectHelperKillWait
+	if halfRem := time.Until(overallDeadline) / 2; halfRem > 0 && halfRem < helperCap {
+		helperCap = halfRem
+	}
+	helperErr := terminateSessionHelpersOpenConnect(cacheDir, current, remainingBudget(overallDeadline, helperCap))
+	if helperErr != nil && !errors.Is(helperErr, errHelperPermissionDenied) {
+		return CurrentSession{}, "", helperErr
+	}
+	routeErr := cleanupSessionProbeRoutes(cacheDir, current, overallDeadline)
+	if routeErr != nil {
+		return CurrentSession{}, "", errors.Join(routeErr, helperErr)
+	}
+	orphanCleaned, pacVerified, orphanErr := runOrphanCleanupForStop(cacheDir, current, overallDeadline)
+	if orphanErr != nil {
+		return CurrentSession{}, "", errors.Join(orphanErr, helperErr)
+	}
+	// Only invoke vpn-core directly when default orphan cleanup did not already
+	// run through vpn-core (avoids double helper probes within the stop budget).
+	// Never mark pacVerified=true if another OpenConnect process is live (daemon
+	// skips recoverIdlePAC while another OpenConnect process is active).
+	if privilegedMode != PrivilegedModeDirect && (!pacVerified || !isDefaultOrphanCleanup()) {
+		if helperCfg, ok := defaultHelperConfigWithBudget(current.HelperSocketPath, overallDeadline, openConnectProbeCmdTimeout); ok && helperAvailable(helperCfg) {
+			if cleanupCfg, ok := defaultHelperConfigWithBudget(current.HelperSocketPath, overallDeadline, openConnectOrphanCleanupTimeout); ok {
+				if cerr := vpnCoreCleanupResolversOpenConnect(cleanupCfg); cerr != nil {
+					return CurrentSession{}, "", errors.Join(cerr, helperErr)
+				}
+				if strings.TrimSpace(current.PAC) != "" && noOtherOpenConnectActive(overallDeadline) {
+					pacVerified = true
+				}
+			} else {
+				return CurrentSession{}, "", errors.Join(context.DeadlineExceeded, helperErr)
+			}
+		}
+	}
+	_ = orphanCleaned
+	if waitErr != nil || errors.Is(helperErr, errHelperPermissionDenied) {
+		if err := verifySessionCleanupConverged(cacheDir, current, overallDeadline, pacVerified, helperErr, waitErr); err != nil {
+			return CurrentSession{}, "", err
+		}
+	}
+	if current.ID != "" {
+		if err := clearCurrentOpenConnectAttemptTimeout(cacheDir, current.ID, remainingBudget(overallDeadline, time.Second)); err != nil {
+			return CurrentSession{}, "", err
+		}
+		return current, "stopped_forced", nil
+	}
+	return current, "stopped_untracked_forced", nil
 }
 
 func waitForSessionCleanup(cacheDir string, current CurrentSession, timeout time.Duration) error {
 	if current.ID == "" || timeout <= 0 {
 		return nil
 	}
-	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	for {
-		pending, err := sessionCleanupPending(cacheDir, current)
+		pending, err := sessionCleanupPending(ctx, cacheDir, current)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				return fmt.Errorf("timeout waiting for openconnect session %s cleanup to finish", current.ID)
+			}
 			return err
 		}
 		if !pending {
 			return nil
 		}
-		if time.Now().After(deadline) {
+		if ctx.Err() != nil {
 			return fmt.Errorf("timeout waiting for openconnect session %s cleanup to finish", current.ID)
 		}
-		time.Sleep(150 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timeout waiting for openconnect session %s cleanup to finish", current.ID)
+		case <-time.After(150 * time.Millisecond):
+		}
 	}
 }
 
-func sessionCleanupPending(cacheDir string, current CurrentSession) (bool, error) {
-	helperPath := filepath.Join(SessionsDir(cacheDir), logFilePrefix+current.ID+"-helpers", "script-wrapper.sh")
-	alive, err := helperProcessAlive(helperPath)
+func sessionHelperScriptPath(cacheDir, sessionID string) string {
+	if strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	return filepath.Join(SessionsDir(cacheDir), logFilePrefix+sessionID+"-helpers", "script-wrapper.sh")
+}
+
+func sessionProbeRouteFiles(cacheDir, sessionID string) (ipsPath, ifacePath string) {
+	if strings.TrimSpace(sessionID) == "" {
+		return "", ""
+	}
+	dir := filepath.Join(SessionsDir(cacheDir), logFilePrefix+sessionID+"-helpers")
+	return filepath.Join(dir, "probe-route-ips"), filepath.Join(dir, "probe-route-iface")
+}
+
+func hasPendingProbeRoutes(cacheDir, sessionID string) (bool, error) {
+	ipsPath, _ := sessionProbeRouteFiles(cacheDir, sessionID)
+	if ipsPath == "" {
+		return false, nil
+	}
+	info, err := os.Lstat(ipsPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	if alive {
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("probe route cache %s is not a regular file", ipsPath)
+	}
+	return info.Size() > 0, nil
+}
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return nil, fmt.Errorf("%s must be a regular file <= %d bytes", path, maxBytes)
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(io.LimitReader(file, maxBytes))
+}
+
+// cleanupSessionProbeRoutes is the Go retry consumer for probe-route-ips left
+// behind when disconnect cleanup was interrupted or failed to remove routes.
+func cleanupSessionProbeRoutes(cacheDir string, current CurrentSession, overallDeadline time.Time) error {
+	ipsPath, ifacePath := sessionProbeRouteFiles(cacheDir, current.ID)
+	if ipsPath == "" {
+		return nil
+	}
+	raw, err := readBoundedRegularFile(ipsPath, 64*1024)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read probe route cache: %w", err)
+	}
+	var addrs []string
+	seen := map[string]bool{}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		value := strings.TrimSpace(line)
+		if value == "" || seen[value] {
+			continue
+		}
+		parsed, parseErr := netip.ParseAddr(value)
+		if parseErr != nil || parsed.Zone() != "" {
+			continue
+		}
+		seen[value] = true
+		addrs = append(addrs, parsed.String())
+	}
+	if len(addrs) == 0 {
+		_ = os.Remove(ipsPath)
+		_ = os.Remove(ifacePath)
+		return nil
+	}
+	iface := strings.TrimSpace(current.Interface)
+	if rawIface, ierr := readBoundedRegularFile(ifacePath, 128); ierr == nil {
+		if v := strings.TrimSpace(string(rawIface)); v != "" {
+			iface = v
+		}
+	}
+	if iface == "" {
+		return fmt.Errorf("cannot verify probe route ownership for session %s without interface", current.ID)
+	}
+
+	var remaining []string
+	var errs []error
+	for _, addr := range addrs {
+		rem := remainingBudget(overallDeadline, openConnectProbeCmdTimeout)
+		if rem <= 0 {
+			remaining = append(remaining, addr)
+			errs = append(errs, context.DeadlineExceeded)
+			continue
+		}
+		lookupCtx, lookupCancel := context.WithTimeout(context.Background(), rem)
+		lookupCmd := execCommandContextOpenConnect(lookupCtx, "/sbin/route", "-n", "get", "-host", addr)
+		lookupCmd.WaitDelay = 500 * time.Millisecond
+		out, lookupErr := lookupCmd.CombinedOutput()
+		lookupCancel()
+		if lookupErr != nil {
+			remaining = append(remaining, addr)
+			errs = append(errs, fmt.Errorf("inspect probe route %s: %w", addr, lookupErr))
+			continue
+		}
+		// Sibling-safe ownership check: require exact interface token equality
+		// so utun1 never matches utun10.
+		if !routeOutputMatchesInterface(out, iface) {
+			continue
+		}
+		delErr := deleteSessionProbeRoute(current, addr, iface, overallDeadline)
+		if delErr != nil {
+			remaining = append(remaining, addr)
+			errs = append(errs, fmt.Errorf("delete probe route %s (%s): %w", addr, iface, delErr))
+		}
+	}
+	if len(remaining) == 0 {
+		if rmErr := os.Remove(ipsPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return rmErr
+		}
+		_ = os.Remove(ifacePath)
+		return nil
+	}
+	tmpPath := ipsPath + ".retry"
+	content := strings.Join(remaining, "\n") + "\n"
+	if writeErr := os.WriteFile(tmpPath, []byte(content), 0o600); writeErr == nil {
+		_ = os.Rename(tmpPath, ipsPath)
+	}
+	return errors.Join(errs...)
+}
+
+func routeOutputMatchesInterface(out []byte, iface string) bool {
+	iface = strings.TrimSpace(iface)
+	if iface == "" {
+		return false
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "interface:" && fields[1] == iface {
+			return true
+		}
+	}
+	return false
+}
+
+func noOtherOpenConnectActive(deadline time.Time) bool {
+	var (
+		processes []openConnectProcess
+		err       error
+	)
+	if fmt.Sprintf("%p", listOpenConnectProcessesOpenConnect) == fmt.Sprintf("%p", listOpenConnectProcesses) {
+		rem := remainingBudget(deadline, openConnectProbeCmdTimeout)
+		if rem <= 0 {
+			return false
+		}
+		processes, err = listOpenConnectProcessesWithTimeout(rem)
+	} else {
+		processes, err = listOpenConnectProcessesOpenConnect()
+	}
+	if err != nil || len(processes) != 0 {
+		return false
+	}
+	var state State
+	if fmt.Sprintf("%p", detectStateOpenConnect) == fmt.Sprintf("%p", DetectState) {
+		rem := remainingBudget(deadline, openConnectProbeCmdTimeout)
+		if rem <= 0 {
+			return false
+		}
+		stateCtx, stateCancel := context.WithTimeout(context.Background(), rem)
+		state, _, _ = DetectStateContext(stateCtx)
+		stateCancel()
+	} else {
+		state, _, _ = detectStateOpenConnect()
+	}
+	return state != StateConnected
+}
+
+func deleteSessionProbeRoute(current CurrentSession, addr, iface string, overallDeadline time.Time) error {
+	if current.PrivilegedMode != PrivilegedModeDirect {
+		if helperCfg, ok := defaultHelperConfigWithBudget(current.HelperSocketPath, overallDeadline, openConnectProbeCmdTimeout); ok && helperAvailable(helperCfg) {
+			if delCfg, ok := defaultHelperConfigWithBudget(current.HelperSocketPath, overallDeadline, openConnectProbeCmdTimeout); ok {
+				return vpnCoreApplyNetRouteOpenConnect(delCfg, vpncore.NetRouteRequest{
+					Op:        "delete",
+					CIDR:      addr,
+					Interface: iface,
+				})
+			}
+			return context.DeadlineExceeded
+		}
+	}
+	rem := remainingBudget(overallDeadline, openConnectProbeCmdTimeout)
+	if rem <= 0 {
+		return context.DeadlineExceeded
+	}
+	if os.Geteuid() == 0 || current.PrivilegedMode == PrivilegedModeDirect {
+		ctx, cancel := context.WithTimeout(context.Background(), rem)
+		defer cancel()
+		cmd := execCommandContextOpenConnect(ctx, "/sbin/route", "-n", "delete", "-host", addr, "-interface", iface)
+		cmd.WaitDelay = 500 * time.Millisecond
+		return cmd.Run()
+	}
+	if err := ensureSudoCredentialsNonInteractive(rem); err != nil {
+		return err
+	}
+	rem = remainingBudget(overallDeadline, openConnectProbeCmdTimeout)
+	if rem <= 0 {
+		return context.DeadlineExceeded
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), rem)
+	defer cancel()
+	cmd := execCommandContextOpenConnect(ctx, "sudo", "-n", "/sbin/route", "-n", "delete", "-host", addr, "-interface", iface)
+	cmd.WaitDelay = 500 * time.Millisecond
+	return cmd.Run()
+}
+
+func sessionCleanupPending(ctx context.Context, cacheDir string, current CurrentSession) (bool, error) {
+	return sessionCleanupPendingWithPAC(ctx, cacheDir, current, true)
+}
+
+func sessionCleanupPendingWithPAC(ctx context.Context, cacheDir string, current CurrentSession, treatInaccessiblePACPending bool) (bool, error) {
+	helperPath := sessionHelperScriptPath(cacheDir, current.ID)
+	procs, err := sessionHelperProcsOpenConnect(ctx, helperPath)
+	if err != nil {
+		return false, err
+	}
+	if len(procs) > 0 {
+		if !current.StartedAt.IsZero() {
+			minStart := current.StartedAt.Add(-2 * time.Second)
+			filtered := procs[:0]
+			for _, proc := range procs {
+				if !proc.start.Before(minStart) {
+					filtered = append(filtered, proc)
+				}
+			}
+			procs = filtered
+		}
+		if len(procs) > 0 {
+			return true, nil
+		}
+	}
+
+	if hasRoutes, routeErr := hasPendingProbeRoutes(cacheDir, current.ID); routeErr != nil {
+		return false, routeErr
+	} else if hasRoutes {
 		return true, nil
+	}
+
+	if strings.TrimSpace(current.PAC) != "" {
+		hasPAC, pacUncertain := orphanedPACBackupPresentOpenConnect(treatInaccessiblePACPending)
+		if hasPAC || (treatInaccessiblePACPending && pacUncertain) {
+			return true, nil
+		}
 	}
 
 	spec := supplementalResolverSpecForConnect(current.Mode, current.Server, ConnectOptions{
@@ -772,7 +1305,7 @@ func sessionCleanupPending(cacheDir string, current CurrentSession) (bool, error
 	if spec.UseScutilState {
 		serviceID := supplementalResolverServiceID(current.ID, spec.Label)
 		for _, suffix := range []string{"DNS", "IPv4"} {
-			exists, err := dynamicStoreKeyExists("State:/Network/Service/" + serviceID + "/" + suffix)
+			exists, err := dynamicStoreKeyExistsOpenConnect(ctx, "State:/Network/Service/"+serviceID+"/"+suffix)
 			if err != nil {
 				return false, err
 			}
@@ -781,50 +1314,346 @@ func sessionCleanupPending(cacheDir string, current CurrentSession) (bool, error
 			}
 		}
 	}
-	for _, domain := range spec.Domains {
+	for _, domain := range append(append([]string(nil), spec.Domains...), spec.BypassDomains...) {
 		domain = strings.TrimSpace(domain)
 		if domain == "" {
 			continue
 		}
-		if _, err := os.Stat(filepath.Join("/etc/resolver", domain)); err == nil {
-			return true, nil
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		marked, err := isMarkedOpenConnectResolverFile(filepath.Join(resolverDirOpenConnect, domain))
+		if err != nil {
 			return false, err
+		}
+		if marked {
+			return true, nil
 		}
 	}
 	return false, nil
+}
+
+func isMarkedOpenConnectResolverFile(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	line, readErr := bufio.NewReader(io.LimitReader(file, 4096)).ReadString('\n')
+	_ = file.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return false, readErr
+	}
+	return vpncore.IsOpenConnectResolverMarker(line), nil
+}
+
+func boundedProbeContext(parent context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if limit <= 0 {
+		limit = openConnectProbeCmdTimeout
+	}
+	return context.WithTimeout(parent, limit)
 }
 
 func helperProcessAlive(helperPath string) (bool, error) {
-	helperPath = strings.TrimSpace(helperPath)
-	if helperPath == "" {
-		return false, nil
-	}
-	out, err := exec.Command("ps", "-axo", "command=").CombinedOutput()
-	if err != nil {
-		return false, fmt.Errorf("ps helper lookup: %w", err)
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if strings.Contains(line, helperPath) {
-			return true, nil
-		}
-	}
-	return false, nil
+	procs, err := sessionHelperProcs(context.Background(), helperPath)
+	return len(procs) > 0, err
 }
 
-func dynamicStoreKeyExists(key string) (bool, error) {
+func commandHasHelperPathArg(cmdline, helperPath string) bool {
+	cmdline = strings.TrimSpace(cmdline)
+	if cmdline == "" || helperPath == "" {
+		return false
+	}
+	// Accept only direct execution of helperPath or a POSIX shell invoking
+	// helperPath as its script argument (never arbitrary viewers like cat/grep).
+	if cmdline == helperPath || strings.HasPrefix(cmdline, helperPath+" ") {
+		return true
+	}
+	for _, shellPrefix := range []string{"/bin/sh ", "sh ", "/bin/bash ", "bash ", "/bin/zsh ", "zsh "} {
+		if rest, ok := strings.CutPrefix(cmdline, shellPrefix); ok {
+			rest = strings.TrimSpace(rest)
+			if rest == helperPath || strings.HasPrefix(rest, helperPath+" ") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sessionHelperProcs(ctx context.Context, helperPath string) ([]sessionHelperProc, error) {
+	helperPath = strings.TrimSpace(helperPath)
+	if helperPath == "" {
+		return nil, nil
+	}
+	cmdCtx, cancel := boundedProbeContext(ctx, openConnectProbeCmdTimeout)
+	defer cancel()
+	cmd := execCommandContextOpenConnect(cmdCtx, "ps", "-ww", "-axo", "pid=,uid=,lstart=,command=")
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC0")
+	cmd.WaitDelay = 500 * time.Millisecond
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if cmdCtx.Err() != nil {
+			return nil, fmt.Errorf("ps helper lookup: %w", cmdCtx.Err())
+		}
+		return nil, fmt.Errorf("ps helper lookup: %w", err)
+	}
+	selfPID := os.Getpid()
+	selfUID := os.Getuid()
+	var procs []sessionHelperProc
+	for _, line := range strings.Split(string(out), "\n") {
+		m := openConnectHelperPSRowRE.FindStringSubmatch(line)
+		if m == nil || !commandHasHelperPathArg(m[4], helperPath) {
+			continue
+		}
+		pid, parseErr := strconv.Atoi(m[1])
+		if parseErr != nil || pid <= 1 || pid == selfPID {
+			continue
+		}
+		uid, uidErr := strconv.Atoi(m[2])
+		if uidErr != nil || (uid != 0 && uid != selfUID) {
+			continue
+		}
+		psStart, timeErr := time.Parse(openConnectHelperPSStartLayout, m[3])
+		if timeErr != nil {
+			continue
+		}
+		comm, start, idErr := helperProcessIdentityOpenConnect(pid)
+		if idErr != nil {
+			if isHelperProcessExited(pid, idErr) {
+				continue
+			}
+			// Fail closed on unreadable/unsupported identity for a matched helper
+			// rather than silently dropping it from pending-cleanup detection.
+			return nil, fmt.Errorf("verify openconnect helper pid %d identity: %w", pid, idErr)
+		}
+		wantComm := filepath.Base(strings.Fields(m[4])[0])
+		commMatches := processidentity.Matches(comm, start, "", time.Time{}, wantComm)
+		if !commMatches && (wantComm == "sh" || m[4] == helperPath || strings.HasPrefix(m[4], helperPath+" ")) {
+			commMatches = comm == "sh" || comm == "bash" || comm == "dash" || comm == "zsh"
+		}
+		if !commMatches {
+			continue
+		}
+		if start.IsZero() || start.Truncate(time.Second).Sub(psStart).Abs() > time.Second {
+			continue
+		}
+		procs = append(procs, sessionHelperProc{pid: pid, comm: comm, start: start})
+	}
+	return procs, nil
+}
+
+func isHelperProcessExited(pid int, idErr error) bool {
+	if errors.Is(idErr, syscall.ESRCH) {
+		return true
+	}
+	// On Darwin, SysctlKinfoProc returns EIO when kern.proc.pid returns 0 bytes
+	// for an exited PID. Confirm exit via kill(pid, 0) == ESRCH so unreadable
+	// identity on a live process still fails closed.
+	if errors.Is(idErr, syscall.EIO) {
+		if err := signalHelperProcessOpenConnect(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return true
+		}
+	}
+	return false
+}
+
+func verifySessionHelperIdentity(proc sessionHelperProc) (bool, error) {
+	if proc.comm == "" || proc.start.IsZero() {
+		return false, errors.New("incomplete helper process identity")
+	}
+	comm, start, err := helperProcessIdentityOpenConnect(proc.pid)
+	if err != nil {
+		if isHelperProcessExited(proc.pid, err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return processidentity.Matches(comm, start, proc.comm, proc.start, ""), nil
+}
+
+func terminateSessionHelpers(cacheDir string, current CurrentSession, timeout time.Duration) error {
+	helperPath := sessionHelperScriptPath(cacheDir, current.ID)
+	if helperPath == "" {
+		return nil
+	}
+	if timeout <= 0 {
+		return nil
+	}
+	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+
+	// Capture verified target identities once; never escalate SIGKILL onto a
+	// newly discovered PID that was not verified in the initial target set.
+	initialProcs, err := sessionHelperProcsOpenConnect(ctx, helperPath)
+	if err != nil {
+		return err
+	}
+	if !current.StartedAt.IsZero() && len(initialProcs) > 0 {
+		minStart := current.StartedAt.Add(-2 * time.Second)
+		filtered := initialProcs[:0]
+		for _, proc := range initialProcs {
+			if !proc.start.Before(minStart) {
+				filtered = append(filtered, proc)
+			}
+		}
+		initialProcs = filtered
+	}
+	if len(initialProcs) == 0 {
+		return nil
+	}
+
+	signalList := func(targets []sessionHelperProc, sig syscall.Signal) (signaled int, permDeniedPID int, err error) {
+		sigName := "-TERM"
+		if sig == syscall.SIGKILL {
+			sigName = "-KILL"
+		}
+		for _, proc := range targets {
+			if proc.pid <= 1 || proc.pid == os.Getpid() {
+				continue
+			}
+			matches, idErr := verifySessionHelperIdentity(proc)
+			if idErr != nil {
+				return signaled, permDeniedPID, fmt.Errorf("verify openconnect helper pid %d identity: %w", proc.pid, idErr)
+			}
+			if !matches {
+				continue
+			}
+			serr := signalHelperProcessOpenConnect(proc.pid, sig)
+			if errors.Is(serr, syscall.EPERM) && current.PrivilegedMode == PrivilegedModeSudo {
+				if rem := remainingBudget(deadline, openConnectProbeCmdTimeout); rem > 0 && ensureSudoCredentialsNonInteractive(rem) == nil {
+					matchesAgain, recheckErr := verifySessionHelperIdentity(proc)
+					if recheckErr == nil && matchesAgain {
+						if rem2 := remainingBudget(deadline, openConnectProbeCmdTimeout); rem2 > 0 {
+							cmdCtx, cmdCancel := context.WithTimeout(context.Background(), rem2)
+							cmd := execCommandContextOpenConnect(cmdCtx, "sudo", "-n", "kill", sigName, strconv.Itoa(proc.pid))
+							cmd.WaitDelay = 500 * time.Millisecond
+							if cmd.Run() == nil {
+								serr = nil
+							}
+							cmdCancel()
+						}
+					}
+				}
+			}
+			switch {
+			case serr == nil:
+				signaled++
+			case errors.Is(serr, syscall.ESRCH):
+			case errors.Is(serr, syscall.EPERM):
+				if permDeniedPID == 0 {
+					permDeniedPID = proc.pid
+				}
+			default:
+				return signaled, permDeniedPID, serr
+			}
+		}
+		return signaled, permDeniedPID, nil
+	}
+
+	anyAlive := func(targets []sessionHelperProc) (bool, error) {
+		for _, proc := range targets {
+			matches, idErr := verifySessionHelperIdentity(proc)
+			if idErr != nil {
+				return true, idErr
+			}
+			if matches {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+
+	signaled, permDeniedPID, err := signalList(initialProcs, syscall.SIGTERM)
+	if err != nil {
+		return err
+	}
+	if signaled == 0 {
+		if permDeniedPID != 0 {
+			return fmt.Errorf("%w: session %s helper pid %d", errHelperPermissionDenied, current.ID, permDeniedPID)
+		}
+		return nil
+	}
+
+	half := timeout / 2
+	if half <= 0 {
+		half = 100 * time.Millisecond
+	}
+	termDeadline := time.Now().Add(half)
+	if termDeadline.After(deadline) {
+		termDeadline = deadline
+	}
+	for time.Now().Before(termDeadline) {
+		alive, err := anyAlive(initialProcs)
+		if err != nil || !alive {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	alive, err := anyAlive(initialProcs)
+	if err != nil || !alive {
+		return err
+	}
+	signaled, killPermPID, err := signalList(initialProcs, syscall.SIGKILL)
+	if err != nil {
+		return err
+	}
+	if killPermPID != 0 && permDeniedPID == 0 {
+		permDeniedPID = killPermPID
+	}
+	if signaled == 0 {
+		if permDeniedPID != 0 {
+			return fmt.Errorf("%w: session %s helper pid %d", errHelperPermissionDenied, current.ID, permDeniedPID)
+		}
+		return nil
+	}
+
+	for time.Now().Before(deadline) {
+		alive, err = anyAlive(initialProcs)
+		if err != nil || !alive {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	alive, err = anyAlive(initialProcs)
+	if err != nil || !alive {
+		return err
+	}
+	if permDeniedPID != 0 {
+		return fmt.Errorf("%w: session %s helper pid %d", errHelperPermissionDenied, current.ID, permDeniedPID)
+	}
+	return fmt.Errorf("openconnect session %s helper process did not exit after SIGKILL", current.ID)
+}
+
+func dynamicStoreKeyExists(ctx context.Context, key string) (bool, error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return false, nil
 	}
-	cmd := exec.Command("scutil")
+	cmdCtx, cancel := boundedProbeContext(ctx, openConnectProbeCmdTimeout)
+	defer cancel()
+	cmd := execCommandContextOpenConnect(cmdCtx, "scutil")
 	cmd.Stdin = strings.NewReader("show " + key + "\n")
+	cmd.WaitDelay = 500 * time.Millisecond
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if cmdCtx.Err() != nil {
+			return false, fmt.Errorf("scutil show %s: %w", key, cmdCtx.Err())
+		}
 		return false, fmt.Errorf("scutil show %s: %w", key, err)
 	}
 	text := string(out)
@@ -832,6 +1661,46 @@ func dynamicStoreKeyExists(key string) (bool, error) {
 		return false, nil
 	}
 	return strings.TrimSpace(text) != "", nil
+}
+
+func runCmdWithTimeout(cmd *exec.Cmd, timeout time.Duration) error {
+	if timeout <= 0 {
+		return context.DeadlineExceeded
+	}
+	if cmd.WaitDelay == 0 {
+		cmd.WaitDelay = 500 * time.Millisecond
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		<-done
+		return context.DeadlineExceeded
+	}
+}
+
+func runCmdOutputWithTimeout(cmd *exec.Cmd, timeout time.Duration) ([]byte, error) {
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := runCmdWithTimeout(cmd, timeout)
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) == 0 {
+			exitErr.Stderr = stderr.Bytes()
+		}
+	}
+	return stdout.Bytes(), err
 }
 
 func waitForStableStart(current CurrentSession, timeout time.Duration) (int, error) {
@@ -938,56 +1807,110 @@ func joinOrNone(values []string) string {
 }
 
 func cleanupOrphanedResolverState(cacheDir string) (bool, error) {
+	cleaned, _, err := cleanupOrphanedResolverStateWithDeadline(cacheDir, openConnectOrphanCleanupTimeout, false)
+	return cleaned, err
+}
+
+func cleanupOrphanedResolverStateWithDeadline(cacheDir string, timeout time.Duration, requirePACCheck bool) (bool, bool, error) {
+	if timeout <= 0 {
+		return false, false, context.DeadlineExceeded
+	}
+	deadline := time.Now().Add(timeout)
 	// Skip host probes when neither resolver artifacts nor a local/root-only PAC
-	// backup needs root helper inspection.
+	// backup needs privileged inspection.
 	hasResolvers := orphanedResolverArtifactsPresent(cacheDir)
-	helperCfg := DefaultPrivilegedHelperConfig()
+	helperCfg, ok := defaultHelperConfigWithBudget("", deadline, openConnectProbeCmdTimeout)
+	if !ok {
+		return false, false, context.DeadlineExceeded
+	}
 	helperAvail := helperAvailable(helperCfg)
-	hasPAC, pacUncertain := orphanedPACBackupPresentOpenConnect(helperAvail)
+	hasPAC, pacUncertain := orphanedPACBackupPresentOpenConnect(helperAvail || requirePACCheck)
 	if !hasResolvers && !hasPAC && !pacUncertain {
-		return false, nil
+		return false, false, nil
 	}
 	// The backup is shared by all OpenConnect sessions, including untracked ones.
-	processes, err := listOpenConnectProcessesOpenConnect()
+	var (
+		processes []openConnectProcess
+		err       error
+	)
+	if fmt.Sprintf("%p", listOpenConnectProcessesOpenConnect) == fmt.Sprintf("%p", listOpenConnectProcesses) {
+		processes, err = listOpenConnectProcessesWithTimeout(remainingBudget(deadline, openConnectProbeCmdTimeout))
+	} else {
+		processes, err = listOpenConnectProcessesOpenConnect()
+	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if len(processes) != 0 {
-		return false, nil
+		return false, false, nil
 	}
-	if state, _, _ := detectStateOpenConnect(); state == StateConnected {
-		return false, nil
+	var state State
+	if fmt.Sprintf("%p", detectStateOpenConnect) == fmt.Sprintf("%p", DetectState) {
+		rem := remainingBudget(deadline, openConnectProbeCmdTimeout)
+		if rem <= 0 {
+			return false, false, context.DeadlineExceeded
+		}
+		stateCtx, stateCancel := context.WithTimeout(context.Background(), rem)
+		state, _, _ = DetectStateContext(stateCtx)
+		stateCancel()
+	} else {
+		state, _, _ = detectStateOpenConnect()
+	}
+	if state == StateConnected {
+		return false, false, nil
 	}
 
 	cacheDir = ResolveCacheDir(cacheDir)
 	cleaned := hasResolvers || hasPAC
 	if helperAvail {
+		cleanupCfg, ok := defaultHelperConfigWithBudget("", deadline, timeout)
+		if !ok {
+			return cleaned, false, context.DeadlineExceeded
+		}
 		// vpncore's resolver_cleanup RPC owns both marked /etc/resolver/* files
 		// and root-only PAC backup restoration without needing sudo.
-		if err := vpnCoreCleanupResolversOpenConnect(helperCfg); err != nil {
-			return cleaned, fmt.Errorf("run orphan cleanup via helper: %w", err)
+		if err := vpnCoreCleanupResolversOpenConnect(cleanupCfg); err != nil {
+			return cleaned, false, fmt.Errorf("run orphan cleanup via helper: %w", err)
 		}
-	} else if err := runOrphanedOpenConnectCleanup(cacheDir, orphanedResolverCleanupScript()); err != nil {
-		return cleaned, err
+	} else {
+		rem := remainingBudget(deadline, timeout)
+		if rem <= 0 {
+			return cleaned, false, context.DeadlineExceeded
+		}
+		if err := runOrphanedOpenConnectCleanup(cacheDir, orphanedResolverCleanupScript(), rem); err != nil {
+			return cleaned, false, err
+		}
 	}
 
 	if orphanedResolverArtifactsPresent(cacheDir) {
-		return cleaned, errors.New("orphaned openconnect resolver artifacts still present after cleanup")
+		return cleaned, false, errors.New("orphaned openconnect resolver artifacts still present after cleanup")
 	}
 	if hasPAC {
 		if _, err := os.Lstat(pacBackupPath); !errors.Is(err, os.ErrNotExist) {
-			return cleaned, errors.New("could not verify removal of orphaned openconnect PAC backup")
+			return cleaned, false, errors.New("could not verify removal of orphaned openconnect PAC backup")
 		}
 	}
-	return cleaned, nil
+	return cleaned, true, nil
 }
 
-func runOrphanedOpenConnectCleanup(cacheDir, script string) error {
+func runOrphanedOpenConnectCleanup(cacheDir, script string, timeout time.Duration) error {
 	if err := os.MkdirAll(RuntimeDir(cacheDir), 0o755); err != nil {
 		return fmt.Errorf("prepare orphan cleanup runtime dir: %w", err)
 	}
-	if err := ensureSudoCredentials(); err != nil {
+	if timeout <= 0 {
+		return context.DeadlineExceeded
+	}
+	deadline := time.Now().Add(timeout)
+	sudoTimeout := remainingBudget(deadline, openConnectProbeCmdTimeout)
+	if sudoTimeout <= 0 {
+		return context.DeadlineExceeded
+	}
+	if err := ensureSudoCredentialsNonInteractive(sudoTimeout); err != nil {
 		return fmt.Errorf("sudo authentication for orphan cleanup: %w", err)
+	}
+	cmdTimeout := remainingBudget(deadline, timeout)
+	if cmdTimeout <= 0 {
+		return context.DeadlineExceeded
 	}
 	execName, execArgs := elevatedCommand(PrivilegedModeSudo, "/bin/sh", "-c", script)
 	cmd := execCommandOpenConnect(execName, execArgs...)
@@ -999,7 +1922,7 @@ func runOrphanedOpenConnectCleanup(cacheDir, script string) error {
 	defer logFile.Close()
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
-	if err := cmd.Run(); err != nil {
+	if err := runCmdWithTimeout(cmd, cmdTimeout); err != nil {
 		return fmt.Errorf("run orphan cleanup: %w; inspect %s", err, logPath)
 	}
 	return nil

@@ -518,3 +518,222 @@ func TestReconcileStackTUNReusesActiveAWGConfigWithoutNegotiate(t *testing.T) {
 		t.Fatal("tryReuseActiveAWGRuntime must refuse non-0600 AWG config file")
 	}
 }
+
+func TestWaveTunCLISessionOutputUsesCanonicalBrand(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "xdg-cache"))
+	cfg := config.Default()
+	cfg.CacheDir = filepath.Join(dir, "cache")
+	cfg.Artifacts.SingboxConfigPath = filepath.Join(dir, "sing-box.json")
+	cfg.Current = &config.CurrentConfig{Server: "edge", Profile: "us"}
+	cfg.Servers = map[string]config.ServerConfig{
+		"edge": {
+			Engine: &config.EngineConfig{Type: config.EngineVLESS},
+			Source: config.SourceConfig{Mode: config.SourceModeDirect, URL: amneziaTestURI},
+			Profiles: map[string]config.ProfileConfig{
+				"us": {Selector: "USA"},
+			},
+		},
+	}
+	cfgPath := filepath.Join(dir, "config.json")
+	if _, err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	profile, err := subscription.ParseVLESSURI(amneziaTestURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevRefresh := refreshSourceFunc
+	prevLookup := lookPathFunc
+	prevLaunch := resolveLaunchModeCLI
+	prevCur := currentSessionStateForSelection
+	prevCurCLI := currentSessionStateCLI
+	prevStart := startSessionFunc
+	prevStop := stopCurrentSessionFunc
+	prevRestore := restoreIdleHostStateCLI
+	prevAvail := vpncoreAvailableCLI
+	prevPS := cleanupProcessListFunc
+	t.Cleanup(func() {
+		refreshSourceFunc = prevRefresh
+		lookPathFunc = prevLookup
+		resolveLaunchModeCLI = prevLaunch
+		currentSessionStateForSelection = prevCur
+		currentSessionStateCLI = prevCurCLI
+		startSessionFunc = prevStart
+		stopCurrentSessionFunc = prevStop
+		restoreIdleHostStateCLI = prevRestore
+		vpncoreAvailableCLI = prevAvail
+		cleanupProcessListFunc = prevPS
+	})
+	refreshSourceFunc = func(config.ProjectConfig) (subscription.CacheSnapshot, error) {
+		return subscription.CacheSnapshot{Profiles: []model.Profile{profile}}, nil
+	}
+	lookPathFunc = func(string) (string, error) { return "/fake/sing-box", nil }
+	resolveLaunchModeCLI = func(string, config.PrivilegedLaunchConfig) (string, error) { return config.LaunchModeDirect, nil }
+	currentSessionStateForSelection = func(string, config.PrivilegedLaunchConfig) (*session.CurrentSession, string, bool, error) {
+		return nil, "inactive", false, nil
+	}
+	currentSessionStateCLI = currentSessionStateForSelection
+	vpncoreAvailableCLI = func() bool { return false }
+	cleanupProcessListFunc = func() ([]byte, error) { return nil, nil }
+	restoreIdleHostStateCLI = func(context.Context) error { return nil }
+	startSessionFunc = func(_ string, target string, p model.Profile, opts session.StartOptions) (session.CurrentSession, error) {
+		return session.CurrentSession{
+			ID:          "sess-brand-1",
+			PID:         4242,
+			ProfileID:   p.ID,
+			ProfileName: p.Name,
+			Engine:      opts.Engine,
+			Mode:        opts.Mode,
+			LaunchMode:  opts.PrivilegedLaunch.Mode,
+			ConfigPath:  target,
+			LogPath:     filepath.Join(dir, "sess.log"),
+		}, nil
+	}
+	stopCurrentSessionFunc = func(string, config.PrivilegedLaunchConfig, bool, time.Duration) (*session.CurrentSession, string, error) {
+		return &session.CurrentSession{ID: "sess-brand-1", PID: 4242, LogPath: filepath.Join(dir, "sess.log")}, "stopped", nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	app := NewWithName(&stdout, &stderr, "wave-tun")
+
+	if code := app.Run([]string{"start", "--config", cfgPath, "edge", "us"}); code != 0 {
+		t.Fatalf("start exit=%d stderr=%q", code, stderr.String())
+	}
+	startOut := stdout.String()
+	for _, want := range []string{
+		"started wave-tun session sess-brand-1",
+		"use `wave-tun status` to inspect state and `wave-tun stop` to stop it",
+	} {
+		if !strings.Contains(startOut, want) {
+			t.Fatalf("start stdout missing %q:\n%s", want, startOut)
+		}
+	}
+	if strings.Contains(startOut+stderr.String(), "vless-tun") {
+		t.Fatalf("start output leaked legacy vless-tun hint:\nstdout=%s\nstderr=%s", startOut, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := app.Run([]string{"stop", "--config", cfgPath}); code != 0 {
+		t.Fatalf("stop exit=%d stderr=%q", code, stderr.String())
+	}
+	stopOut := stdout.String()
+	if !strings.Contains(stopOut, "stopped wave-tun session sess-brand-1") {
+		t.Fatalf("stop stdout missing canonical brand:\n%s", stopOut)
+	}
+	if strings.Contains(stopOut+stderr.String(), "vless-tun") {
+		t.Fatalf("stop output leaked legacy vless-tun hint:\nstdout=%s\nstderr=%s", stopOut, stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := app.Run([]string{"list", "--config", filepath.Join(dir, "missing.json")}); code != 1 {
+		t.Fatalf("missing config exit=%d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "wave-tun init --config") || strings.Contains(stderr.String(), "vless-tun") {
+		t.Fatalf("missing config stderr = %q, want canonical wave-tun init hint", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := app.Run([]string{"diagnose", "tunnel", "extra-arg"}); code != 2 {
+		t.Fatalf("diagnose extra-arg exit=%d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "wave-tun diagnose config") || strings.Contains(stderr.String(), "vless-tun") {
+		t.Fatalf("diagnose stderr = %q, want canonical wave-tun diagnose hint", stderr.String())
+	}
+}
+
+func TestStackStopIdleRestoreFailureEmitsProviderStopFailed(t *testing.T) {
+	path, _ := stackCLIConfig(t)
+	dir := filepath.Dir(path)
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "xdg-cache"))
+
+	prevRestore := restoreIdleHostStateCLI
+	prevAvail := vpncoreAvailableCLI
+	prevPS := cleanupProcessListFunc
+	prevCur := currentSessionStateForSelection
+	prevStop := stopCurrentSessionFunc
+	t.Cleanup(func() {
+		restoreIdleHostStateCLI = prevRestore
+		vpncoreAvailableCLI = prevAvail
+		cleanupProcessListFunc = prevPS
+		currentSessionStateForSelection = prevCur
+		stopCurrentSessionFunc = prevStop
+	})
+	vpncoreAvailableCLI = func() bool { return false }
+	cleanupProcessListFunc = func() ([]byte, error) { return nil, nil }
+	currentSessionStateForSelection = func(string, config.PrivilegedLaunchConfig) (*session.CurrentSession, string, bool, error) {
+		return nil, "inactive", false, nil
+	}
+	stopCurrentSessionFunc = func(string, config.PrivilegedLaunchConfig, bool, time.Duration) (*session.CurrentSession, string, error) {
+		return nil, "none", nil
+	}
+	restoreIdleHostStateCLI = func(context.Context) error { return io.ErrUnexpectedEOF }
+
+	var stdout, stderr bytes.Buffer
+	code := NewWithName(&stdout, &stderr, "wave-tun").Run([]string{"stop", "--config", path})
+	if code != 1 {
+		t.Fatalf("stop exit=%d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), string(stack.ProviderStopFailed)) || strings.Contains(stderr.String(), string(stack.ProviderStartFailed)) {
+		t.Fatalf("stop stderr = %q, want PROVIDER_STOP_FAILED without PROVIDER_START_FAILED", stderr.String())
+	}
+
+	// Legacy-only config (no OpenConnect server, no active-stack.json) must also emit PROVIDER_STOP_FAILED on stop/idle errors.
+	legacyDir := t.TempDir()
+	legacyCfg := config.Default()
+	legacyCfg.CacheDir = filepath.Join(legacyDir, "cache")
+	legacyCfg.Network.Mode = config.RenderModeTun
+	legacyCfg.Servers = map[string]config.ServerConfig{
+		"edge": {
+			Engine:   &config.EngineConfig{Type: config.EngineVLESS},
+			Source:   config.SourceConfig{Mode: config.SourceModeDirect, URL: amneziaTestURI},
+			Profiles: map[string]config.ProfileConfig{"us": {Selector: "USA"}},
+		},
+	}
+	legacyPath := filepath.Join(legacyDir, "config.json")
+	if _, err := config.SaveConfig(legacyPath, legacyCfg); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = NewWithName(&stdout, &stderr, "wave-tun").Run([]string{"stop", "--config", legacyPath})
+	if code != 1 {
+		t.Fatalf("legacy stop exit=%d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), string(stack.ProviderStopFailed)) || strings.Contains(stderr.String(), string(stack.ProviderStartFailed)) {
+		t.Fatalf("legacy stop stderr = %q, want PROVIDER_STOP_FAILED without PROVIDER_START_FAILED", stderr.String())
+	}
+}
+
+func TestClearRuntimeStateFilesRespectsProviderAndPreservesLiveVLESS(t *testing.T) {
+	cache := t.TempDir()
+	// Write a live VLESS session record using this test process's real identity
+	// so session.SessionAlive confirms live while openconnect.ClearCurrentIfInactive
+	// must recognize it as a non-OpenConnect record and leave it intact.
+	pid := os.Getpid()
+	comm, start, err := cleanupIdentityFunc(pid)
+	if err != nil {
+		t.Skipf("processidentity unavailable on this platform: %v", err)
+	}
+	vlessCur := session.CurrentSession{
+		ID:           "live-vless-shared-path",
+		PID:          pid,
+		ProcessComm:  comm,
+		ProcessStart: start,
+		Engine:       config.EngineSingbox,
+	}
+	if err := session.SaveCurrent(cache, vlessCur); err != nil {
+		t.Fatal(err)
+	}
+	clearRuntimeStateFiles(context.Background(), []string{cache}, false, false)
+	got, loadErr := session.LoadCurrent(cache)
+	if loadErr != nil || got.ID != vlessCur.ID {
+		t.Fatalf("clearRuntimeStateFiles deleted live VLESS record: got=%+v err=%v", got, loadErr)
+	}
+}

@@ -1,6 +1,9 @@
 package vpncore
 
-import "path/filepath"
+import (
+	"path/filepath"
+	"time"
+)
 
 const (
 	defaultServiceLabel      = "works.relux.vpn-core"
@@ -22,6 +25,14 @@ type ServiceConfig struct {
 	SocketPath string
 	HelperDir  string
 	RuntimeDir string
+	Timeout    time.Duration
+}
+
+func (c ServiceConfig) effectiveTimeout() time.Duration {
+	if c.Timeout > 0 {
+		return c.Timeout
+	}
+	return rpcResponseTimeoutVPNCore
 }
 
 type ServiceStatus struct {

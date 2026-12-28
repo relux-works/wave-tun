@@ -2,6 +2,7 @@ package openconnect
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -634,4 +635,682 @@ func TestOrphanedResolverCleanupScriptRestoresPAC(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStopOpenConnectHelperModeNoDuplicateSIGTERMAndEscalates(t *testing.T) {
+	started := time.Now().Add(-time.Hour)
+	withIdentitySeams(t, "openconnect", started, nil)
+	cleanupCalls := withStopCleanupSeams(t)
+
+	prevSignal := vpnCoreSignalHandleOpenConnect
+	prevAvail := vpnCoreAvailableOpenConnect
+	prevCoreCleanup := vpnCoreCleanupResolversOpenConnect
+	t.Cleanup(func() {
+		vpnCoreSignalHandleOpenConnect = prevSignal
+		vpnCoreAvailableOpenConnect = prevAvail
+		vpnCoreCleanupResolversOpenConnect = prevCoreCleanup
+	})
+
+	cache := t.TempDir()
+	handle := strings.Repeat("a", 48)
+	current := CurrentSession{
+		ID:             "helper-stop-1",
+		PID:            4242,
+		Handle:         handle,
+		PrivilegedMode: PrivilegedModeHelper,
+		ProcessComm:    "openconnect",
+		ProcessStart:   started,
+	}
+	if err := SaveCurrent(cache, current); err != nil {
+		t.Fatal(err)
+	}
+
+	var helperSignals []string
+	alive := true
+	vpnCoreSignalHandleOpenConnect = func(_ vpncore.ServiceConfig, gotHandle, sig string) (string, error) {
+		if gotHandle != handle {
+			t.Fatalf("handle = %q, want %q", gotHandle, handle)
+		}
+		helperSignals = append(helperSignals, sig)
+		if sig == "-KILL" {
+			alive = false
+		}
+		return "", nil
+	}
+	processAliveOpenConnect = func(int) (bool, error) { return alive, nil }
+	orphanCalls := 0
+	cleanupOrphanedResolverStateOpenConnect = func(string) (bool, error) {
+		orphanCalls++
+		return true, nil
+	}
+	coreCleanupCalls := 0
+	vpnCoreAvailableOpenConnect = func(vpncore.ServiceConfig) bool { return true }
+	vpnCoreCleanupResolversOpenConnect = func(vpncore.ServiceConfig) error {
+		coreCleanupCalls++
+		return nil
+	}
+
+	start := time.Now()
+	_, status, err := Stop(cache, 800*time.Millisecond)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+	if status != "stopped_forced" {
+		t.Fatalf("status = %q, want stopped_forced", status)
+	}
+	// Helper mode maps -INT to -TERM once and MUST NOT re-send a duplicate -TERM
+	// mid-grace before escalating to -KILL.
+	wantSignals := []string{"-TERM", "-KILL"}
+	if !reflect.DeepEqual(helperSignals, wantSignals) {
+		t.Fatalf("helper signals = %v, want %v", helperSignals, wantSignals)
+	}
+	if *cleanupCalls != 1 || orphanCalls != 1 || coreCleanupCalls != 1 {
+		t.Fatalf("cleanupCalls=%d orphanCalls=%d coreCleanupCalls=%d, want 1/1/1", *cleanupCalls, orphanCalls, coreCleanupCalls)
+	}
+	if _, err := LoadCurrent(cache); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("current session not cleared: %v", err)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("Stop() took %s, expected tight bounded completion", elapsed)
+	}
+}
+
+func TestStopOpenConnectEscalatesHungHelperScriptAndConvergesOnFirstStop(t *testing.T) {
+	started := time.Now().Add(-time.Hour)
+	signals := withIdentitySeams(t, "openconnect", started, nil)
+
+	cache := t.TempDir()
+	sessionID := "hung-helper-1"
+	helperPath := sessionHelperScriptPath(cache, sessionID)
+	if err := os.MkdirAll(filepath.Dir(helperPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Fake hung disconnect wrapper that ignores SIGTERM (requires SIGKILL escalation).
+	if err := os.WriteFile(helperPath, []byte("#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command("/bin/sh", helperPath)
+	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := child.Start(); err != nil {
+		t.Fatalf("start fake hung helper: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = child.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		if child.Process != nil {
+			_ = syscall.Kill(-child.Process.Pid, syscall.SIGKILL)
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	})
+
+	// Wait briefly until ps + kernel identity verification observe the fake helper process.
+	seenHelper := false
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
+		procs, err := sessionHelperProcs(context.Background(), helperPath)
+		if err == nil && len(procs) > 0 {
+			seenHelper = true
+			break
+		}
+	}
+	if !seenHelper {
+		t.Fatalf("fake helper process %s never became visible in ps", helperPath)
+	}
+
+	current := CurrentSession{
+		ID:             sessionID,
+		PID:            4242,
+		PrivilegedMode: PrivilegedModeDirect,
+		ProcessComm:    "openconnect",
+		ProcessStart:   started,
+	}
+	if err := SaveCurrent(cache, current); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate openconnect exiting immediately on -INT while script-wrapper.sh hangs.
+	processAliveOpenConnect = func(int) (bool, error) { return len(*signals) == 0, nil }
+	orphanCalls := 0
+	cleanupOrphanedResolverStateOpenConnect = func(string) (bool, error) {
+		orphanCalls++
+		return true, nil
+	}
+
+	start := time.Now()
+	_, status, err := Stop(cache, 1200*time.Millisecond)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("first Stop() failed on hung helper script: %v", err)
+	}
+	if status != "stopped_forced" {
+		t.Fatalf("status = %q, want stopped_forced", status)
+	}
+	if orphanCalls != 1 {
+		t.Fatalf("orphan cleanup calls = %d, want 1", orphanCalls)
+	}
+	if _, err := LoadCurrent(cache); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("current session record survived first Stop(): %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fake hung helper process was not terminated by SIGKILL escalation")
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("Stop() took %s, expected bounded escalation convergence", elapsed)
+	}
+}
+
+func TestTerminateSessionHelpersVerifiesIdentityAndPreservesEPERM(t *testing.T) {
+	started := time.Now().Add(-time.Minute).UTC()
+	prevProcs := sessionHelperProcsOpenConnect
+	prevIdentity := helperProcessIdentityOpenConnect
+	prevSignal := signalHelperProcessOpenConnect
+	t.Cleanup(func() {
+		sessionHelperProcsOpenConnect = prevProcs
+		helperProcessIdentityOpenConnect = prevIdentity
+		signalHelperProcessOpenConnect = prevSignal
+	})
+
+	t.Run("reused_pid_is_never_signaled", func(t *testing.T) {
+		sessionHelperProcsOpenConnect = func(context.Context, string) ([]sessionHelperProc, error) {
+			return []sessionHelperProc{{pid: 99991, comm: "sh", start: started}}, nil
+		}
+		helperProcessIdentityOpenConnect = func(int) (string, time.Time, error) {
+			return "unrelated", started.Add(time.Hour), nil
+		}
+		signalCalls := 0
+		signalHelperProcessOpenConnect = func(int, syscall.Signal) error {
+			signalCalls++
+			return nil
+		}
+		if err := terminateSessionHelpers(t.TempDir(), CurrentSession{ID: "reuse-1"}, 200*time.Millisecond); err != nil {
+			t.Fatalf("terminateSessionHelpers() error = %v", err)
+		}
+		if signalCalls != 0 {
+			t.Fatalf("signaled reused PID %d times, want 0", signalCalls)
+		}
+	})
+
+	t.Run("eperm_helper_fails_closed_when_still_pending", func(t *testing.T) {
+		cache := t.TempDir()
+		sigOpen := withIdentitySeams(t, "openconnect", started, nil)
+		processAliveOpenConnect = func(int) (bool, error) { return len(*sigOpen) == 0, nil }
+		sessionHelperProcsOpenConnect = func(context.Context, string) ([]sessionHelperProc, error) {
+			return []sessionHelperProc{{pid: 99992, comm: "sh", start: started}}, nil
+		}
+		helperProcessIdentityOpenConnect = func(int) (string, time.Time, error) {
+			return "sh", started, nil
+		}
+		signalHelperProcessOpenConnect = func(int, syscall.Signal) error {
+			return syscall.EPERM
+		}
+		current := CurrentSession{ID: "eperm-1", PID: 4242, PrivilegedMode: PrivilegedModeDirect, ProcessComm: "openconnect", ProcessStart: started}
+		if err := SaveCurrent(cache, current); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := Stop(cache, 300*time.Millisecond)
+		if !errors.Is(err, errHelperPermissionDenied) {
+			t.Fatalf("Stop() err = %v, want errHelperPermissionDenied", err)
+		}
+		if _, loadErr := LoadCurrent(cache); loadErr != nil {
+			t.Fatalf("current record was cleared despite surviving EPERM helper: %v", loadErr)
+		}
+	})
+}
+
+func TestStopStaleSessionPreservesRecordOnCleanupFailureForRetry(t *testing.T) {
+	started := time.Now().Add(-time.Hour)
+	withIdentitySeams(t, "openconnect", started, nil)
+	processAliveOpenConnect = func(int) (bool, error) { return false, nil }
+	cache := t.TempDir()
+	current := CurrentSession{ID: "stale-retry-1", PID: 4242, ProcessComm: "openconnect", ProcessStart: started}
+	if err := SaveCurrent(cache, current); err != nil {
+		t.Fatal(err)
+	}
+	failCleanup := true
+	cleanupErr := errors.New("resolver cleanup failed")
+	cleanupOrphanedResolverStateOpenConnect = func(string) (bool, error) {
+		if failCleanup {
+			return false, cleanupErr
+		}
+		return true, nil
+	}
+	if _, _, err := Stop(cache, time.Second); !errors.Is(err, cleanupErr) {
+		t.Fatalf("first Stop() err = %v, want %v", err, cleanupErr)
+	}
+	if saved, err := LoadCurrent(cache); err != nil || saved.ID != current.ID {
+		t.Fatalf("record lost before cleanup succeeded: saved=%+v err=%v", saved, err)
+	}
+	failCleanup = false
+	if _, status, err := Stop(cache, time.Second); err != nil || status != "stale_cleaned" {
+		t.Fatalf("retry Stop() status=%q err=%v, want stale_cleaned/nil", status, err)
+	}
+	if _, err := LoadCurrent(cache); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("record survived successful retry cleanup: %v", err)
+	}
+}
+
+func TestStopLiveSessionDoesNotDeleteReplacedCurrentRecord(t *testing.T) {
+	started := time.Now().Add(-time.Hour)
+	signals := withIdentitySeams(t, "openconnect", started, nil)
+	prevWait := waitForSessionCleanupOpenConnect
+	t.Cleanup(func() { waitForSessionCleanupOpenConnect = prevWait })
+
+	cache := t.TempDir()
+	oldSession := CurrentSession{ID: "old-live-1", PID: 4242, PrivilegedMode: PrivilegedModeDirect, ProcessComm: "openconnect", ProcessStart: started}
+	newSession := CurrentSession{ID: "new-live-2", PID: 5252, PrivilegedMode: PrivilegedModeDirect, ProcessComm: "openconnect", ProcessStart: started.Add(time.Minute)}
+	if err := SaveCurrent(cache, oldSession); err != nil {
+		t.Fatal(err)
+	}
+	processAliveOpenConnect = func(int) (bool, error) { return len(*signals) == 0, nil }
+	waitForSessionCleanupOpenConnect = func(c string, _ CurrentSession, _ time.Duration) error {
+		return SaveCurrent(c, newSession)
+	}
+	if _, status, err := Stop(cache, time.Second); err != nil || status != "stopped" {
+		t.Fatalf("Stop() status=%q err=%v, want stopped/nil", status, err)
+	}
+	got, err := LoadCurrent(cache)
+	if err != nil || got.ID != newSession.ID {
+		t.Fatalf("replacement record was overwritten/deleted: got=%+v err=%v", got, err)
+	}
+}
+
+func TestStopOpenConnectCleanupFallbackErrorFailsClosed(t *testing.T) {
+	started := time.Now().Add(-time.Hour)
+	signals := withIdentitySeams(t, "openconnect", started, nil)
+	prevWait := waitForSessionCleanupOpenConnect
+	prevTerm := terminateSessionHelpersOpenConnect
+	t.Cleanup(func() {
+		waitForSessionCleanupOpenConnect = prevWait
+		terminateSessionHelpersOpenConnect = prevTerm
+	})
+
+	cache := t.TempDir()
+	current := CurrentSession{
+		ID:             "fallback-fail-1",
+		PID:            4242,
+		PrivilegedMode: PrivilegedModeDirect,
+		ProcessComm:    "openconnect",
+		ProcessStart:   started,
+	}
+	if err := SaveCurrent(cache, current); err != nil {
+		t.Fatal(err)
+	}
+	processAliveOpenConnect = func(int) (bool, error) { return len(*signals) == 0, nil }
+	waitForSessionCleanupOpenConnect = func(string, CurrentSession, time.Duration) error {
+		return errors.New("timeout waiting for openconnect session fallback-fail-1 cleanup to finish")
+	}
+	termCalls := 0
+	terminateSessionHelpersOpenConnect = func(string, CurrentSession, time.Duration) error {
+		termCalls++
+		return nil
+	}
+	cleanupErr := errors.New("orphaned openconnect resolver artifacts still present after cleanup")
+	cleanupOrphanedResolverStateOpenConnect = func(string) (bool, error) {
+		return true, cleanupErr
+	}
+
+	_, _, err := Stop(cache, 300*time.Millisecond)
+	if !errors.Is(err, cleanupErr) {
+		t.Fatalf("Stop() err = %v, want %v", err, cleanupErr)
+	}
+	if termCalls != 1 {
+		t.Fatalf("terminateSessionHelpers calls = %d, want 1", termCalls)
+	}
+	if _, loadErr := LoadCurrent(cache); loadErr != nil {
+		t.Fatalf("current session record was cleared despite fallback cleanup failure: %v", loadErr)
+	}
+}
+
+func TestWaitForSessionCleanupBoundsHungProbeCommands(t *testing.T) {
+	prevExec := execCommandContextOpenConnect
+	t.Cleanup(func() { execCommandContextOpenConnect = prevExec })
+	execCommandContextOpenConnect = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "/bin/sleep", "30")
+	}
+
+	start := time.Now()
+	err := waitForSessionCleanup(t.TempDir(), CurrentSession{ID: "bounded-probe"}, 250*time.Millisecond)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "timeout waiting for openconnect session bounded-probe cleanup to finish") {
+		t.Fatalf("waitForSessionCleanup() err = %v, want bounded timeout", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("waitForSessionCleanup() hung for %s despite 250ms bound", elapsed)
+	}
+}
+
+func TestHelperDiscoveryOwnershipAndFailClosedChecks(t *testing.T) {
+	helperPath := "/tmp/cache/sessions/openconnect-session-abc-helpers/script-wrapper.sh"
+	for _, tc := range []struct {
+		cmd  string
+		want bool
+	}{
+		{helperPath, true},
+		{helperPath + " --probe-sync-apply", true},
+		{"/bin/sh " + helperPath, true},
+		{"sh " + helperPath + " --probe-sync-apply", true},
+		{"cat " + helperPath, false},
+		{"/usr/bin/grep foo " + helperPath, false},
+		{"tail -f " + helperPath, false},
+	} {
+		if got := commandHasHelperPathArg(tc.cmd, helperPath); got != tc.want {
+			t.Fatalf("commandHasHelperPathArg(%q) = %v, want %v", tc.cmd, got, tc.want)
+		}
+	}
+
+	t.Run("identity_error_fails_closed", func(t *testing.T) {
+		prevExec := execCommandContextOpenConnect
+		prevID := helperProcessIdentityOpenConnect
+		t.Cleanup(func() {
+			execCommandContextOpenConnect = prevExec
+			helperProcessIdentityOpenConnect = prevID
+		})
+		now := time.Now().UTC().Format(openConnectHelperPSStartLayout)
+		row := fmt.Sprintf("42424 %d %s /bin/sh %s\n", os.Getuid(), now, helperPath)
+		execCommandContextOpenConnect = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+			return exec.CommandContext(ctx, "/bin/sh", "-c", "printf '%s' "+shellQuote(row))
+		}
+		helperProcessIdentityOpenConnect = func(int) (string, time.Time, error) {
+			return "", time.Time{}, syscall.EACCES
+		}
+		if _, err := sessionHelperProcs(context.Background(), helperPath); !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("sessionHelperProcs() err = %v, want EACCES", err)
+		}
+	})
+
+	t.Run("starting_pid_zero_eperm_helper_fails_closed", func(t *testing.T) {
+		cache := t.TempDir()
+		started := time.Now().Add(-time.Minute).UTC()
+		prevProcs := sessionHelperProcsOpenConnect
+		prevID := helperProcessIdentityOpenConnect
+		prevSig := signalHelperProcessOpenConnect
+		prevAvail := vpnCoreAvailableOpenConnect
+		t.Cleanup(func() {
+			sessionHelperProcsOpenConnect = prevProcs
+			helperProcessIdentityOpenConnect = prevID
+			signalHelperProcessOpenConnect = prevSig
+			vpnCoreAvailableOpenConnect = prevAvail
+		})
+		_ = isolateOrphanCleanupForTest(t)
+		vpnCoreAvailableOpenConnect = func(vpncore.ServiceConfig) bool { return false }
+		sessionHelperProcsOpenConnect = func(context.Context, string) ([]sessionHelperProc, error) {
+			return []sessionHelperProc{{pid: 99993, comm: "sh", start: started}}, nil
+		}
+		helperProcessIdentityOpenConnect = func(int) (string, time.Time, error) {
+			return "sh", started, nil
+		}
+		signalHelperProcessOpenConnect = func(int, syscall.Signal) error { return syscall.EPERM }
+		if err := SaveCurrent(cache, CurrentSession{ID: "starting-eperm", PID: 0, StartedAt: started}); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := Stop(cache, 300*time.Millisecond)
+		if !errors.Is(err, errHelperPermissionDenied) {
+			t.Fatalf("Stop() err = %v, want errHelperPermissionDenied", err)
+		}
+		if _, loadErr := LoadCurrent(cache); loadErr != nil {
+			t.Fatalf("starting record cleared despite surviving EPERM helper: %v", loadErr)
+		}
+	})
+
+	t.Run("stale_skipped_cleanup_preserves_record_when_pac_or_resolver_pending", func(t *testing.T) {
+		_ = isolateOrphanCleanupForTest(t)
+		cache := t.TempDir()
+		started := time.Now().Add(-time.Hour).UTC()
+		withIdentitySeams(t, "openconnect", started, nil)
+		// Restore production orphan cleanup seam so this fixture exercises the
+		// real deadline-aware path against the mocked live-process list.
+		cleanupOrphanedResolverStateOpenConnect = cleanupOrphanedResolverState
+		prevAvail, prevState := vpnCoreAvailableOpenConnect, detectStateOpenConnect
+		t.Cleanup(func() {
+			vpnCoreAvailableOpenConnect, detectStateOpenConnect = prevAvail, prevState
+		})
+		vpnCoreAvailableOpenConnect = func(vpncore.ServiceConfig) bool { return false }
+		detectStateOpenConnect = func() (State, string, error) { return StateDisconnected, "", nil }
+		processAliveOpenConnect = func(int) (bool, error) { return false, nil }
+		// Simulate another live OpenConnect process causing orphan cleanup to skip with (false, false, nil).
+		listOpenConnectProcessesOpenConnect = func() ([]openConnectProcess, error) {
+			return []openConnectProcess{{PID: 7777, Args: []string{"openconnect", "https://other.example"}}}, nil
+		}
+		if err := os.WriteFile(pacBackupPath, []byte("Wi-Fi\tNo\t(null)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		current := CurrentSession{ID: "stale-pac-1", PID: 4242, PAC: "http://pac.example/wpad.pac", ProcessComm: "openconnect", ProcessStart: started}
+		if err := SaveCurrent(cache, current); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Stop(cache, 400*time.Millisecond); err == nil {
+			t.Fatal("Stop() succeeded despite retained PAC backup and skipped orphan cleanup")
+		}
+		if saved, err := LoadCurrent(cache); err != nil || saved.ID != current.ID {
+			t.Fatalf("stale record lost despite pending PAC backup: saved=%+v err=%v", saved, err)
+		}
+	})
+}
+
+func TestCleanupSessionProbeRoutesSiblingSafeAndRetryable(t *testing.T) {
+	prevExec := execCommandContextOpenConnect
+	prevAvail := vpnCoreAvailableOpenConnect
+	prevRoute := vpnCoreApplyNetRouteOpenConnect
+	t.Cleanup(func() {
+		execCommandContextOpenConnect = prevExec
+		vpnCoreAvailableOpenConnect = prevAvail
+		vpnCoreApplyNetRouteOpenConnect = prevRoute
+	})
+
+	cache := t.TempDir()
+	current := CurrentSession{ID: "probe-retry-1", Interface: "utun9", PrivilegedMode: PrivilegedModeHelper}
+	ipsPath, ifacePath := sessionProbeRouteFiles(cache, current.ID)
+	if err := os.MkdirAll(filepath.Dir(ipsPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 198.51.100.10 belongs to utun1 (owned -> delete);
+	// 198.51.100.20 belongs to utun10 (prefix collision must NOT match utun1!).
+	current.Interface = "utun1"
+	if err := os.WriteFile(ipsPath, []byte("198.51.100.10\n198.51.100.20\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ifacePath, []byte("utun1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	execCommandContextOpenConnect = func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+		addr := args[len(args)-1]
+		if addr == "198.51.100.10" {
+			return exec.CommandContext(ctx, "/bin/sh", "-c", "printf '  interface: utun1\\n'")
+		}
+		return exec.CommandContext(ctx, "/bin/sh", "-c", "printf '  interface: utun10\\n'")
+	}
+	vpnCoreAvailableOpenConnect = func(vpncore.ServiceConfig) bool { return true }
+
+	// First pass: delete fails -> 198.51.100.10 retained, utun10 route 198.51.100.20 never deleted.
+	var deleted []vpncore.NetRouteRequest
+	failDelete := true
+	vpnCoreApplyNetRouteOpenConnect = func(_ vpncore.ServiceConfig, req vpncore.NetRouteRequest) error {
+		deleted = append(deleted, req)
+		if failDelete {
+			return errors.New("route busy")
+		}
+		return nil
+	}
+	if err := cleanupSessionProbeRoutes(cache, current, time.Now().Add(2*time.Second)); err == nil {
+		t.Fatal("first cleanupSessionProbeRoutes() = nil, want error")
+	}
+	if len(deleted) != 1 || deleted[0].CIDR != "198.51.100.10" || deleted[0].Interface != "utun1" {
+		t.Fatalf("unexpected delete calls = %+v", deleted)
+	}
+	raw, err := os.ReadFile(ipsPath)
+	if err != nil || strings.TrimSpace(string(raw)) != "198.51.100.10" {
+		t.Fatalf("retained probe-route-ips = %q, err=%v", raw, err)
+	}
+
+	// Second pass: delete succeeds -> probe-route-ips and probe-route-iface removed cleanly.
+	failDelete = false
+	if err := cleanupSessionProbeRoutes(cache, current, time.Now().Add(2*time.Second)); err != nil {
+		t.Fatalf("retry cleanupSessionProbeRoutes() error = %v", err)
+	}
+	if _, err := os.Lstat(ipsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("probe-route-ips survived successful retry: %v", err)
+	}
+}
+
+func TestClearCurrentIfInactivePreservesLiveSession(t *testing.T) {
+	started := time.Now().Add(-time.Minute).UTC()
+	withIdentitySeams(t, "openconnect", started, nil)
+	cache := t.TempDir()
+	live := CurrentSession{ID: "live-keep", PID: 4242, Server: "https://vpn.example", ProcessComm: "openconnect", ProcessStart: started}
+	if err := SaveCurrent(cache, live); err != nil {
+		t.Fatal(err)
+	}
+	processAliveOpenConnect = func(int) (bool, error) { return true, nil }
+	if err := ClearCurrentIfInactive(cache); err != nil {
+		t.Fatalf("ClearCurrentIfInactive(live) error = %v", err)
+	}
+	if got, err := LoadCurrent(cache); err != nil || got.ID != live.ID {
+		t.Fatalf("live record was deleted: got=%+v err=%v", got, err)
+	}
+
+	// Connecting OpenConnect preconnect record must NOT be deleted even when PID==0 / !alive.
+	processAliveOpenConnect = func(int) (bool, error) { return false, nil }
+	connecting := CurrentSession{ID: "preconnect-1", PID: 0, Server: "https://vpn.example", Connecting: true}
+	if err := SaveCurrent(cache, connecting); err != nil {
+		t.Fatal(err)
+	}
+	if err := ClearCurrentIfInactive(cache); err != nil {
+		t.Fatalf("ClearCurrentIfInactive(connecting) error = %v", err)
+	}
+	if got, err := LoadCurrent(cache); err != nil || got.ID != connecting.ID {
+		t.Fatalf("connecting record was deleted: got=%+v err=%v", got, err)
+	}
+
+	// Non-OpenConnect (e.g. VLESS) record sharing runtime/current-session.json must NOT be deleted.
+	vlessRecord := CurrentSession{ID: "vless-1", PID: 5555, ProcessComm: "sing-box"}
+	if err := SaveCurrent(cache, vlessRecord); err != nil {
+		t.Fatal(err)
+	}
+	if err := ClearCurrentIfInactive(cache); err != nil {
+		t.Fatalf("ClearCurrentIfInactive(vless) error = %v", err)
+	}
+	if got, err := LoadCurrent(cache); err != nil || got.ID != vlessRecord.ID {
+		t.Fatalf("non-openconnect record was deleted: got=%+v err=%v", got, err)
+	}
+
+	// Inactive OpenConnect record IS cleared cleanly.
+	if err := SaveCurrent(cache, live); err != nil {
+		t.Fatal(err)
+	}
+	if err := ClearCurrentIfInactive(cache); err != nil {
+		t.Fatalf("ClearCurrentIfInactive(dead) error = %v", err)
+	}
+	if _, err := LoadCurrent(cache); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("inactive record survived ClearCurrentIfInactive: %v", err)
+	}
+}
+
+func TestRunCmdWithTimeoutZeroFailsClosedWithoutRunning(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "should-not-exist")
+	cmd := exec.Command("/bin/sh", "-c", "touch "+shellQuote(marker))
+	if err := runCmdWithTimeout(cmd, 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("runCmdWithTimeout(0) = %v, want context.DeadlineExceeded", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("command executed despite zero timeout: %v", err)
+	}
+	if err := runOrphanedOpenConnectCleanup(t.TempDir(), "true", 0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("runOrphanedOpenConnectCleanup(0) = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestSudoOnlyPACConvergenceAndSiblingPACVerification(t *testing.T) {
+	t.Run("sudo_only_pac_session_routes_uncertain_eacces_through_sudo", func(t *testing.T) {
+		_ = isolateOrphanCleanupForTest(t)
+		prevPAC := orphanedPACBackupPresentOpenConnect
+		prevAvail := vpnCoreAvailableOpenConnect
+		prevState := detectStateOpenConnect
+		prevExec := execCommandOpenConnect
+		t.Cleanup(func() {
+			orphanedPACBackupPresentOpenConnect = prevPAC
+			vpnCoreAvailableOpenConnect = prevAvail
+			detectStateOpenConnect = prevState
+			execCommandOpenConnect = prevExec
+		})
+		orphanedPACBackupPresentOpenConnect = func(checkUncertain bool) (bool, bool) {
+			return false, checkUncertain
+		}
+		vpnCoreAvailableOpenConnect = func(vpncore.ServiceConfig) bool { return false }
+		detectStateOpenConnect = func() (State, string, error) { return StateDisconnected, "", nil }
+		sudoCalls := 0
+		execCommandOpenConnect = func(name string, args ...string) *exec.Cmd {
+			sudoCalls++
+			return exec.Command("/usr/bin/true")
+		}
+		cache := t.TempDir()
+		// Without requirePACCheck, EACCES without helper does not invoke sudo (preserves non-PAC behavior).
+		if _, verified, err := cleanupOrphanedResolverStateWithDeadline(cache, time.Second, false); err != nil || verified || sudoCalls != 0 {
+			t.Fatalf("requirePACCheck=false: verified=%v sudoCalls=%d err=%v", verified, sudoCalls, err)
+		}
+		// With requirePACCheck (PAC session), EACCES routes through bounded sudo verification.
+		if _, verified, err := cleanupOrphanedResolverStateWithDeadline(cache, time.Second, true); err != nil || !verified || sudoCalls == 0 {
+			t.Fatalf("requirePACCheck=true: verified=%v sudoCalls=%d err=%v", verified, sudoCalls, err)
+		}
+	})
+
+	t.Run("direct_helper_cleanup_does_not_mark_pac_verified_while_other_openconnect_runs", func(t *testing.T) {
+		_ = isolateOrphanCleanupForTest(t)
+		started := time.Now().Add(-time.Hour).UTC()
+		signals := withIdentitySeams(t, "openconnect", started, nil)
+		cleanupOrphanedResolverStateOpenConnect = cleanupOrphanedResolverState
+		prevPAC := orphanedPACBackupPresentOpenConnect
+		prevAvail := vpnCoreAvailableOpenConnect
+		prevCleanup := vpnCoreCleanupResolversOpenConnect
+		prevState := detectStateOpenConnect
+		prevSignal := vpnCoreSignalHandleOpenConnect
+		prevWait := waitForSessionCleanupOpenConnect
+		t.Cleanup(func() {
+			orphanedPACBackupPresentOpenConnect = prevPAC
+			vpnCoreAvailableOpenConnect = prevAvail
+			vpnCoreCleanupResolversOpenConnect = prevCleanup
+			detectStateOpenConnect = prevState
+			vpnCoreSignalHandleOpenConnect = prevSignal
+			waitForSessionCleanupOpenConnect = prevWait
+		})
+		orphanedPACBackupPresentOpenConnect = func(checkUncertain bool) (bool, bool) { return false, checkUncertain }
+		vpnCoreAvailableOpenConnect = func(vpncore.ServiceConfig) bool { return true }
+		vpnCoreCleanupResolversOpenConnect = func(vpncore.ServiceConfig) error { return nil }
+		detectStateOpenConnect = func() (State, string, error) { return StateDisconnected, "", nil }
+		listOpenConnectProcessesOpenConnect = func() ([]openConnectProcess, error) {
+			return []openConnectProcess{{PID: 8888, Args: []string{"openconnect", "https://other.example"}}}, nil
+		}
+		sigCount := 0
+		vpnCoreSignalHandleOpenConnect = func(vpncore.ServiceConfig, string, string) (string, error) {
+			sigCount++
+			return "", nil
+		}
+		_ = signals
+		processAliveOpenConnect = func(int) (bool, error) { return sigCount == 0, nil }
+		waitForSessionCleanupOpenConnect = func(string, CurrentSession, time.Duration) error {
+			return errors.New("timeout waiting for cleanup")
+		}
+		cache := t.TempDir()
+		current := CurrentSession{
+			ID: "pac-other-live", PID: 4242, Handle: strings.Repeat("b", 48),
+			PrivilegedMode: PrivilegedModeHelper, PAC: "http://pac.example/wpad.pac",
+			ProcessComm: "openconnect", ProcessStart: started,
+		}
+		if err := SaveCurrent(cache, current); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Stop(cache, 500*time.Millisecond); err == nil {
+			t.Fatal("Stop() succeeded despite inaccessible PAC backup while another OpenConnect process was active")
+		}
+		if saved, err := LoadCurrent(cache); err != nil || saved.ID != current.ID {
+			t.Fatalf("record was cleared despite unverified PAC restoration: saved=%+v err=%v", saved, err)
+		}
+	})
 }

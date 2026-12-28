@@ -483,6 +483,9 @@ func (p *OpenConnectProvider) Stop(ctx context.Context, spec MemberSpec, force b
 		return m, selectErr
 	}
 	if !sameGateway(current.Server, selected.ServerURL) || (current.Profile != "" && current.Profile != selected.Profile) {
+		if !m.Active {
+			return m, nil
+		}
 		return m, errors.New("openconnect session changed before stop")
 	}
 	cache, err := p.cache(spec)

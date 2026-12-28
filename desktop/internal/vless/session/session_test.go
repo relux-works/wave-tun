@@ -245,7 +245,7 @@ func TestCleanupOrphanSidecarsReportsWithoutSignal(t *testing.T) {
 			}
 			want := []string{
 				"leftover xray sidecar process: pid " + tc.pid + ", config /tmp/xray_freedom.json, command " + cmd,
-				"it may belong to another vless-tun session that uses the same Xray config, or to another program",
+				"it may belong to another wave-tun session that uses the same Xray config, or to another program",
 				"then start again",
 			}
 			{
@@ -267,7 +267,7 @@ func TestCleanupOrphanSidecarsReportsWithoutSignal(t *testing.T) {
 				}
 			}
 			// Negative: no stop or kill command and no ownership claim.
-			for _, forbidden := range []string{"vless-tun stop", "kill ", "no vless-tun session record"} {
+			for _, forbidden := range []string{"vless-tun stop", "wave-tun stop", "kill ", "no vless-tun session record", "no wave-tun session record"} {
 				if strings.Contains(msg, forbidden) {
 					t.Fatalf("refusal contains %q:\n%s", forbidden, msg)
 				}

@@ -112,7 +112,7 @@ func callActive(cfg ServiceConfig, request Request) (Response, error) {
 }
 
 func callActiveWithLog(cfg ServiceConfig, request Request, logFile *os.File) (Response, error) {
-	response, err := callWithTimeoutAndLog(cfg, request, rpcResponseTimeoutVPNCore, logFile)
+	response, err := callWithTimeoutAndLog(cfg, request, cfg.effectiveTimeout(), logFile)
 	if err == nil || !isUnavailable(err) {
 		return response, withRPCTimeoutSnapshot(cfg, request.Action, err)
 	}
@@ -137,17 +137,25 @@ func withRPCTimeoutSnapshot(cfg ServiceConfig, action string, err error) error {
 	if !isRPCTimeout(err) {
 		return err
 	}
+	effective := cfg.effectiveTimeout()
+	if cfg.Timeout > 0 {
+		return &RPCTimeoutError{
+			Action:          action,
+			ResponseTimeout: effective,
+			cause:           err,
+		}
+	}
 	status, statusErr := inspectExactServiceWithTimeout(cfg, rpcTimeoutSnapshotTimeoutVPNCore)
 	if statusErr != nil {
 		return &RPCTimeoutError{
 			Action:          action,
-			ResponseTimeout: rpcResponseTimeoutVPNCore,
+			ResponseTimeout: effective,
 			cause:           err,
 		}
 	}
 	return &RPCTimeoutError{
 		Action:          action,
-		ResponseTimeout: rpcResponseTimeoutVPNCore,
+		ResponseTimeout: effective,
 		Status:          &status,
 		cause:           err,
 	}

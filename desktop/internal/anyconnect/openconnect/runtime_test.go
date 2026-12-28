@@ -3333,6 +3333,53 @@ func TestConnectFailsBeforeSessionArtifactsWhenSudoUnavailableNonInteractive(t *
 	}
 }
 
+func TestScriptDiagnosticsWrapperStopsProbeWarmupAndUsesCachedProbeIPsOnDisconnect(t *testing.T) {
+	script := scriptDiagnosticsWrapperScript("/tmp/openconnect.log", "/Users/operator/.local/bin/vpn-slice --domains-vpn-dns corp.example 10.0.0.0/8", &supplementalResolverSpec{
+		Label:                "split-include",
+		SearchDomain:         "corp.example",
+		Nameservers:          []string{"10.23.16.4"},
+		Domains:              []string{"corp.example"},
+		ProbeHosts:           []string{"gitlab.services.corp.example"},
+		ManageSearchResolver: true,
+	}, "", []string{"10.0.0.0/8"}, nil)
+
+	for _, needle := range []string{
+		`probe_warmup_pid_file="$helper_dir/probe-warmup.pid"`,
+		`probe_route_ips_file="$helper_dir/probe-route-ips"`,
+		`probe_route_iface_file="$helper_dir/probe-route-iface"`,
+		"probe_warmup_identity_matches()",
+		"stop_probe_host_route_warmup()",
+		`setpgrp(0, 0)`,
+		`kill -KILL -- -"$warmup_pid"`,
+		`"$warmup_script --probe-sync-apply"|"/bin/sh $warmup_script --probe-sync-apply"`,
+		`if [ "$action" = "remove" ]; then`,
+		`keep_file="$probe_route_ips_file.keep.$$"`,
+		`awk -v iface="$TUNDEV" '$1 == "interface:" && $2 == iface { found = 1 } END { exit !found }'`,
+		`/sbin/route -n delete -host "$addr" -interface "$TUNDEV"`,
+		`/usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 /sbin/route -n delete -host "$VPNGATEWAY"`,
+		`/usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 scutil < "$cmd_file"`,
+		`if printf '%s\n' "$TUNDEV" > "$probe_route_iface_file" && printf '%s\n' "$addr" >> "$probe_route_ips_file"; then`,
+		"vpnc_wrapper_probe_route_sync: remove cached %s",
+		"/usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 scutil --dns",
+	} {
+		if !strings.Contains(script, needle) {
+			t.Fatalf("wrapper script missing %q", needle)
+		}
+	}
+	if strings.Contains(script, `grep -Fq "interface: $TUNDEV"`) {
+		t.Fatal("wrapper script still uses prefix-vulnerable grep -Fq interface match")
+	}
+	if strings.Contains(script, "%!s") {
+		t.Fatalf("wrapper script has malformed fmt.Sprintf directive:\n%s", script)
+	}
+	discIdx := strings.Index(script, "  disconnect)\n")
+	stopIdx := strings.Index(script, "    if stop_probe_host_route_warmup; then\n      sync_probe_host_routes remove\n    fi\n")
+	if discIdx < 0 || stopIdx < discIdx {
+		t.Fatalf("disconnect branch does not gate probe route removal on stop_probe_host_route_warmup")
+	}
+	checkShellSyntax(t, script)
+}
+
 func containsString(values []string, needle string) bool {
 	for _, value := range values {
 		if value == needle {

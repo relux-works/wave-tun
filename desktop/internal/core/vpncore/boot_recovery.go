@@ -237,8 +237,12 @@ func (d *serviceDaemon) recoverIdlePAC(snap hostNetSnapshot) error {
 			}
 		}
 		if errors.Join(errs...) == nil && !d.activeKind("openconnect") {
-			_ = removeStateFile(path)
+			if rmErr := removeStateFile(path); rmErr != nil {
+				errs = append(errs, rmErr)
+			}
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, err)
 	}
 	for svc, u := range snap.dirtyPAC {
 		if !handled[svc] && isWaveTunPACURL(u) {

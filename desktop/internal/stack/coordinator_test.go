@@ -543,3 +543,245 @@ func TestStackStateLockHonorsCancellation(t *testing.T) {
 		t.Fatal("concurrent lock ignored cancellation")
 	}
 }
+
+func TestStopFailuresReturnProviderStopFailedNeverStartFailed(t *testing.T) {
+	t.Run("stop_stack_provider_error", func(t *testing.T) {
+		c, oc, _, _ := testCoordinator(t)
+		if _, err := c.StartStack(context.Background(), []string{"corp-a/outside"}, StartStackOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		oc.failure["corp-a/outside"] = "stop"
+		_, err := c.StopStack(context.Background(), DownOptions{})
+		assertCode(t, err, ProviderStopFailed)
+		if strings.Contains(err.Error(), string(ProviderStartFailed)) {
+			t.Fatalf("stop failure leaked PROVIDER_START_FAILED: %v", err)
+		}
+		if strings.Contains(err.Error(), "(stopping, )") {
+			t.Fatalf("stop failure has empty member comma formatting: %v", err)
+		}
+		if !strings.Contains(err.Error(), "PROVIDER_STOP_FAILED (stopping):") {
+			t.Fatalf("unexpected error format: %v", err)
+		}
+	})
+
+	t.Run("stop_stack_idle_restore_error", func(t *testing.T) {
+		c, _, _, _ := testCoordinator(t)
+		c.onIdleRestore = func(context.Context) error { return errors.New("restore failed") }
+		if _, err := c.StartStack(context.Background(), []string{"corp-a/outside"}, StartStackOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := c.StopStack(context.Background(), DownOptions{})
+		assertCode(t, err, ProviderStopFailed)
+	})
+
+	t.Run("down_provider_error", func(t *testing.T) {
+		c, oc, _, _ := testCoordinator(t)
+		if _, err := c.StartStack(context.Background(), []string{"corp-a/outside"}, StartStackOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		oc.failure["corp-a/outside"] = "stop"
+		_, err := c.Down(context.Background(), "corp-a/outside", DownOptions{})
+		assertCode(t, err, ProviderStopFailed)
+	})
+
+	t.Run("up_replace_stop_previous_egress_error", func(t *testing.T) {
+		c, _, tun, _ := testCoordinator(t)
+		if _, err := c.Up(context.Background(), "amnezia/us", UpOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		tun.failure["amnezia/us"] = "stop"
+		_, err := c.Up(context.Background(), "other/us", UpOptions{Replace: true})
+		assertCode(t, err, ProviderStopFailed)
+	})
+}
+
+func TestStopStackAndDownConvergeStaleTrackedOverlayOnFirstStop(t *testing.T) {
+	t.Run("stop_stack_cleans_dead_tracked_overlay_on_first_call", func(t *testing.T) {
+		c, oc, _, log := testCoordinator(t)
+		restores := 0
+		c.onIdleRestore = func(context.Context) error {
+			restores++
+			return nil
+		}
+		if _, err := c.StartStack(context.Background(), []string{"corp-a/outside"}, StartStackOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate overlay exiting unexpectedly (pid=0, inactive) while active-stack.json still tracks it.
+		delete(oc.active, "corp-a")
+		before := len(log.all())
+
+		report, err := c.StopStack(context.Background(), DownOptions{})
+		if err != nil || report.State != StateIdle || report.Verdict != VerdictClose || restores != 1 {
+			t.Fatalf("StopStack() = %+v, err=%v, restores=%d; want idle/Close/1", report, err, restores)
+		}
+		events := log.all()[before:]
+		if !reflect.DeepEqual(events, []string{"stop:corp-a/outside"}) {
+			t.Fatalf("stale overlay stop events = %v, want [stop:corp-a/outside]", events)
+		}
+		saved, err := readState(c.statePath)
+		if err != nil || len(saved.Members) != 0 {
+			t.Fatalf("active stack state not cleared: %+v %v", saved, err)
+		}
+	})
+
+	t.Run("down_cleans_dead_tracked_overlay_and_reconciles_egress", func(t *testing.T) {
+		c, oc, tun, log := testCoordinator(t)
+		if _, err := c.StartStack(context.Background(), []string{"corp-a/outside", "amnezia/us"}, StartStackOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		delete(oc.active, "corp-a")
+		before := len(log.all())
+
+		report, err := c.Down(context.Background(), "corp-a/outside", DownOptions{})
+		if err != nil || report.State != StateActive || report.Verdict != VerdictClose {
+			t.Fatalf("Down() = %+v, err=%v; want active/Close", report, err)
+		}
+		events := log.all()[before:]
+		want := []string{"stop:corp-a/outside", "reconcile:amnezia/us"}
+		if !reflect.DeepEqual(events, want) {
+			t.Fatalf("Down() events = %v, want %v", events, want)
+		}
+		if len(tun.reconciled) != 1 || len(tun.reconciled[0].DNS.Domains) != 0 {
+			t.Fatalf("surviving egress did not drop dead overlay fragments: %+v", tun.reconciled)
+		}
+	})
+
+	t.Run("down_dead_tracked_overlay_reconcile_failure_remains_retryable", func(t *testing.T) {
+		c, oc, tun, log := testCoordinator(t)
+		if _, err := c.StartStack(context.Background(), []string{"corp-a/outside", "amnezia/us"}, StartStackOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		delete(oc.active, "corp-a")
+		tun.failure["amnezia/us"] = "reconcile"
+
+		_, err := c.Down(context.Background(), "corp-a/outside", DownOptions{})
+		assertCode(t, err, ProviderStopFailed)
+		saved, readErr := readState(c.statePath)
+		if readErr != nil || len(saved.Members) != 2 {
+			t.Fatalf("dead overlay dropped before surviving egress reconciled: saved=%+v err=%v", saved, readErr)
+		}
+
+		delete(tun.failure, "amnezia/us")
+		before := len(log.all())
+		report, err := c.Down(context.Background(), "corp-a/outside", DownOptions{})
+		if err != nil || report.State != StateActive {
+			t.Fatalf("retry Down() = %+v, err=%v", report, err)
+		}
+		if got := log.all()[before:]; !reflect.DeepEqual(got, []string{"stop:corp-a/outside", "reconcile:amnezia/us"}) {
+			t.Fatalf("retry Down() events = %v, want stop+reconcile", got)
+		}
+		saved, readErr = readState(c.statePath)
+		if readErr != nil || len(saved.Members) != 1 || saved.Members[0].Spec.Server != "amnezia" {
+			t.Fatalf("persisted stack after retry = %+v, err=%v", saved, readErr)
+		}
+	})
+
+	t.Run("down_active_overlay_reconcile_failure_remains_retryable", func(t *testing.T) {
+		c, _, tun, log := testCoordinator(t)
+		if _, err := c.StartStack(context.Background(), []string{"corp-a/outside", "amnezia/us"}, StartStackOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		tun.failure["amnezia/us"] = "reconcile"
+
+		_, err := c.Down(context.Background(), "corp-a/outside", DownOptions{})
+		assertCode(t, err, ProviderStopFailed)
+		saved, readErr := readState(c.statePath)
+		if readErr != nil || len(saved.Members) != 2 {
+			t.Fatalf("active overlay dropped before surviving egress reconciled: saved=%+v err=%v", saved, readErr)
+		}
+
+		delete(tun.failure, "amnezia/us")
+		before := len(log.all())
+		report, err := c.Down(context.Background(), "corp-a/outside", DownOptions{})
+		if err != nil || report.State != StateActive {
+			t.Fatalf("retry Down() = %+v, err=%v", report, err)
+		}
+		if got := log.all()[before:]; !reflect.DeepEqual(got, []string{"stop:corp-a/outside", "reconcile:amnezia/us"}) {
+			t.Fatalf("retry Down() events = %v, want stop+reconcile", got)
+		}
+		saved, readErr = readState(c.statePath)
+		if readErr != nil || len(saved.Members) != 1 || saved.Members[0].Spec.Server != "amnezia" {
+			t.Fatalf("persisted stack after retry = %+v, err=%v", saved, readErr)
+		}
+	})
+
+	t.Run("down_stale_profile_preserves_different_active_profile_on_same_server", func(t *testing.T) {
+		c, _, tun, log := testCoordinator(t)
+		if _, err := c.Up(context.Background(), "amnezia/us", UpOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate profile replacement on disk (amnezia/eu active while state still tracks amnezia/us).
+		tun.active["amnezia"] = MemberSpec{Selector: "amnezia/eu", Server: "amnezia", Profile: "eu", Kind: ProviderVLESS, Role: "egress"}
+		before := len(log.all())
+		report, err := c.Down(context.Background(), "amnezia/us", DownOptions{})
+		if err != nil || report.State != StateActive {
+			t.Fatalf("Down(amnezia/us) = %+v, err=%v", report, err)
+		}
+		if got := log.all()[before:]; len(got) != 0 {
+			t.Fatalf("Down(stale profile) unexpectedly stopped sibling profile: %v", got)
+		}
+		if _, ok := tun.active["amnezia"]; !ok {
+			t.Fatal("active sibling amnezia/eu was stopped")
+		}
+		if len(report.Members) != 1 || report.Members[0].Spec.Selector != "amnezia/eu" || !report.Members[0].Active {
+			t.Fatalf("Down(amnezia/us) dropped active sibling from report: %+v", report.Members)
+		}
+		saved, readErr := readState(c.statePath)
+		if readErr != nil || len(saved.Members) != 1 || saved.Members[0].Spec.Selector != "amnezia/eu" {
+			t.Fatalf("Down(amnezia/us) dropped active sibling from persisted state: saved=%+v err=%v", saved, readErr)
+		}
+	})
+
+	t.Run("down_dead_tracked_overlay_stop_error_returns_provider_stop_failed", func(t *testing.T) {
+		c, oc, _, _ := testCoordinator(t)
+		if _, err := c.StartStack(context.Background(), []string{"corp-a/outside"}, StartStackOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		delete(oc.active, "corp-a")
+		oc.failure["corp-a/outside"] = "stop"
+		_, err := c.Down(context.Background(), "corp-a/outside", DownOptions{})
+		assertCode(t, err, ProviderStopFailed)
+	})
+
+	t.Run("openconnect_provider_stop_handles_stale_and_replaced_inactive_cache", func(t *testing.T) {
+		spec := MemberSpec{Selector: "corp-a/outside", Server: "corp-a", Profile: "outside", Kind: ProviderOpenConnect, Role: "overlay"}
+		cfg := config.ProjectConfig{Servers: map[string]config.ServerConfig{
+			"corp-a": {
+				Engine: &config.EngineConfig{Type: config.EngineOpenConnect},
+				OpenConnect: &config.OpenConnectServerConfig{
+					ServerURL: "https://vpn.example",
+					CacheDir:  t.TempDir(),
+				},
+				Profiles: map[string]config.ProfileConfig{
+					"outside": {OpenConnect: &openconnectcfg.ProfileConfig{Name: "Native Outside", Mode: "split-include"}},
+				},
+			},
+		}}
+		deadSession := openconnect.CurrentSession{
+			ID:      "dead-oc-1",
+			PID:     0,
+			Server:  "https://vpn.example",
+			Profile: "Native Outside",
+		}
+		stopCalls := 0
+		provider := &OpenConnectProvider{
+			Config:       cfg,
+			LoadSession:  func(string) (openconnect.CurrentSession, error) { return deadSession, nil },
+			SessionAlive: func(openconnect.CurrentSession) (bool, int, error) { return false, 0, nil },
+			StopSession: func(string, time.Duration) (openconnect.CurrentSession, string, error) {
+				stopCalls++
+				return deadSession, "cleared_starting", nil
+			},
+		}
+		m, err := provider.Stop(context.Background(), spec, false, time.Second)
+		if err != nil || m.Active || stopCalls != 1 {
+			t.Fatalf("stale Stop() = %+v, err=%v, stopCalls=%d", m, err, stopCalls)
+		}
+		// Inactive record belonging to another gateway in shared cache must return clean inactive no-op.
+		deadSession.Server = "https://other-gw.example"
+		m, err = provider.Stop(context.Background(), spec, false, time.Second)
+		if err != nil || m.Active || stopCalls != 1 {
+			t.Fatalf("foreign inactive Stop() = %+v, err=%v, stopCalls=%d", m, err, stopCalls)
+		}
+	})
+}

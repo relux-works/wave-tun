@@ -979,6 +979,9 @@ search_backup="$helper_dir/search.tailscale.backup"
 default_gateway_file="$helper_dir/default-gateway"
 default_interface_file="$helper_dir/default-interface"
 public_nameserver_file="$helper_dir/public-nameservers"
+probe_warmup_pid_file="$helper_dir/probe-warmup.pid"
+probe_route_ips_file="$helper_dir/probe-route-ips"
+probe_route_iface_file="$helper_dir/probe-route-iface"
 log_file=%s
 base_command=%s
 shim_label=%s
@@ -1183,7 +1186,7 @@ remove_scoped_default_route() {
 
 remove_vpn_gateway_route() {
   [ -n "${VPNGATEWAY:-}" ] || return 0
-  if /sbin/route -n delete -host "$VPNGATEWAY" >/dev/null 2>&1; then
+  if /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 /sbin/route -n delete -host "$VPNGATEWAY" >/dev/null 2>&1; then
     printf 'vpnc_wrapper_vpngateway_route_remove: %%s\n' "$VPNGATEWAY" >> "$log_file" 2>&1
   fi
 }
@@ -1295,6 +1298,38 @@ sync_probe_host_routes() {
   action=$1
   [ -n "$probe_hosts" ] || return 0
   [ -n "${TUNDEV:-}" ] || return 0
+  if [ "$action" = "remove" ]; then
+    if [ -s "$probe_route_ips_file" ]; then
+      keep_file="$probe_route_ips_file.keep.$$"
+      rm -f "$keep_file"
+      awk '!seen[$0]++' "$probe_route_ips_file" | while IFS= read -r addr; do
+        [ -n "$addr" ] || continue
+        route_info=$(/usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 /sbin/route -n get -host "$addr" 2>/dev/null)
+        route_rc=$?
+        if [ "$route_rc" -ne 0 ]; then
+          printf '%%s\n' "$addr" >> "$keep_file"
+          continue
+        fi
+        # Only delete host routes still pointing at this exact TUNDEV (avoid utun1 matching utun10).
+        if ! printf '%%s\n' "$route_info" | awk -v iface="$TUNDEV" '$1 == "interface:" && $2 == iface { found = 1 } END { exit !found }'; then
+          continue
+        fi
+        if /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 /sbin/route -n delete -host "$addr" -interface "$TUNDEV" >/dev/null 2>&1; then
+          printf 'vpnc_wrapper_probe_route_sync: remove cached %%s\n' "$addr" >> "$log_file" 2>&1
+        else
+          printf '%%s\n' "$addr" >> "$keep_file"
+          printf 'vpnc_wrapper_probe_route_sync_failed: remove cached %%s\n' "$addr" >> "$log_file" 2>&1
+        fi
+      done
+      if [ -s "$keep_file" ]; then
+        mv -f "$keep_file" "$probe_route_ips_file"
+        return 1
+      else
+        rm -f "$probe_route_ips_file" "$probe_route_iface_file" "$keep_file"
+      fi
+    fi
+    return 0
+  fi
   printf '%%s\n' "$probe_hosts" | while IFS= read -r host; do
     [ -n "$host" ] || continue
     printf 'vpnc_wrapper_probe_route_sync_begin: %%s %%s %%s\n' "$action" "$host" "$TUNDEV" >> "$log_file" 2>&1
@@ -1316,12 +1351,17 @@ sync_probe_host_routes() {
       /sbin/route -n delete -host "$addr" >/dev/null 2>&1 || true
       case "$action" in
         apply)
-          if /sbin/route -n add -host "$addr" -interface "$TUNDEV" >/dev/null 2>&1; then
-            printf 'vpnc_wrapper_probe_route_sync: %%s %%s %%s -> %%s\n' "$action" "$host" "$addr" "$TUNDEV" >> "$log_file" 2>&1
-          elif /sbin/route -n change -host "$addr" -interface "$TUNDEV" >/dev/null 2>&1; then
-            printf 'vpnc_wrapper_probe_route_sync: %%s %%s %%s -> %%s\n' "$action" "$host" "$addr" "$TUNDEV" >> "$log_file" 2>&1
+          # Persist recoverable route intent before mutating routing table.
+          if printf '%%s\n' "$TUNDEV" > "$probe_route_iface_file" && printf '%%s\n' "$addr" >> "$probe_route_ips_file"; then
+            if /sbin/route -n add -host "$addr" -interface "$TUNDEV" >/dev/null 2>&1; then
+              printf 'vpnc_wrapper_probe_route_sync: %%s %%s %%s -> %%s\n' "$action" "$host" "$addr" "$TUNDEV" >> "$log_file" 2>&1
+            elif /sbin/route -n change -host "$addr" -interface "$TUNDEV" >/dev/null 2>&1; then
+              printf 'vpnc_wrapper_probe_route_sync: %%s %%s %%s -> %%s\n' "$action" "$host" "$addr" "$TUNDEV" >> "$log_file" 2>&1
+            else
+              printf 'vpnc_wrapper_probe_route_sync_failed: %%s %%s %%s -> %%s\n' "$action" "$host" "$addr" "$TUNDEV" >> "$log_file" 2>&1
+            fi
           else
-            printf 'vpnc_wrapper_probe_route_sync_failed: %%s %%s %%s -> %%s\n' "$action" "$host" "$addr" "$TUNDEV" >> "$log_file" 2>&1
+            printf 'vpnc_wrapper_probe_route_sync_failed: persist %%s %%s %%s -> %%s\n' "$action" "$host" "$addr" "$TUNDEV" >> "$log_file" 2>&1
           fi
           ;;
         remove)
@@ -1333,16 +1373,99 @@ sync_probe_host_routes() {
   done
 }
 
+probe_warmup_identity_matches() {
+  check_pid=$1
+  want_uid=$2
+  want_lstart=$3
+  warmup_script="$helper_dir/script-wrapper.sh"
+  ps_out=$(LC_ALL=C TZ=UTC0 /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 ps -ww -p "$check_pid" -o uid=,pgid=,lstart=,command= 2>/dev/null)
+  ps_rc=$?
+  if [ "$ps_rc" -ne 0 ]; then
+    if ! kill -0 "$check_pid" 2>/dev/null; then
+      return 2
+    fi
+    return 1
+  fi
+  parsed=$(printf '%%s\n' "$ps_out" | awk 'NR==1 {uid=$1; pgid=$2; lstart=$3" "$4" "$5" "$6" "$7; $1=$2=$3=$4=$5=$6=$7=""; sub(/^[ \t]+/, ""); printf "%%s\t%%s\t%%s\t%%s\n", uid, pgid, lstart, $0}')
+  tab=$(printf '\t')
+  IFS="$tab" read -r obs_uid obs_pgid obs_lstart obs_cmd <<EOF
+$parsed
+EOF
+  [ -n "$obs_uid" ] && [ -n "$obs_pgid" ] && [ -n "$obs_lstart" ] || return 1
+  [ "$obs_uid" = "$want_uid" ] || return 2
+  [ "$obs_pgid" = "$check_pid" ] || return 2
+  [ "$obs_lstart" = "$want_lstart" ] || return 2
+  case "$obs_cmd" in
+    "$warmup_script --probe-sync-apply"|"/bin/sh $warmup_script --probe-sync-apply"|"sh $warmup_script --probe-sync-apply"|"/bin/bash $warmup_script --probe-sync-apply"|"bash $warmup_script --probe-sync-apply") return 0 ;;
+    *) return 2 ;;
+  esac
+}
+
+stop_probe_host_route_warmup() {
+  [ -f "$probe_warmup_pid_file" ] || return 0
+  tab=$(printf '\t')
+  IFS="$tab" read -r warmup_pid warmup_uid warmup_lstart < "$probe_warmup_pid_file" 2>/dev/null || true
+  case "$warmup_pid" in
+    ''|*[!0-9]*) rm -f "$probe_warmup_pid_file"; return 0 ;;
+  esac
+  if [ -z "$warmup_uid" ] || [ -z "$warmup_lstart" ]; then
+    # Incomplete identity metadata: refuse blind signaling and fail closed if PID is alive.
+    if kill -0 "$warmup_pid" 2>/dev/null; then
+      return 1
+    fi
+    rm -f "$probe_warmup_pid_file"
+    return 0
+  fi
+  probe_warmup_identity_matches "$warmup_pid" "$warmup_uid" "$warmup_lstart"
+  match_rc=$?
+  if [ "$match_rc" -eq 2 ]; then
+    # Process exited or PID was reused by an unrelated process; do not signal.
+    rm -f "$probe_warmup_pid_file"
+    return 0
+  fi
+  if [ "$match_rc" -ne 0 ]; then
+    return 1
+  fi
+  kill -TERM -- -"$warmup_pid" 2>/dev/null || true
+  warmup_wait=0
+  while [ "$warmup_wait" -lt 10 ] && kill -0 -- -"$warmup_pid" 2>/dev/null; do
+    sleep 0.1
+    warmup_wait=$((warmup_wait + 1))
+  done
+  if kill -0 -- -"$warmup_pid" 2>/dev/null; then
+    probe_warmup_identity_matches "$warmup_pid" "$warmup_uid" "$warmup_lstart"
+    recheck_rc=$?
+    if [ "$recheck_rc" -eq 0 ]; then
+      kill -KILL -- -"$warmup_pid" 2>/dev/null || true
+      warmup_wait=0
+      while [ "$warmup_wait" -lt 5 ] && kill -0 -- -"$warmup_pid" 2>/dev/null; do
+        sleep 0.1
+        warmup_wait=$((warmup_wait + 1))
+      done
+    elif [ "$recheck_rc" -eq 1 ]; then
+      return 1
+    fi
+  fi
+  if kill -0 -- -"$warmup_pid" 2>/dev/null; then
+    return 1
+  fi
+  rm -f "$probe_warmup_pid_file"
+  return 0
+}
+
 launch_probe_host_route_warmup() {
   [ -n "$probe_hosts" ] || return 0
   [ -n "${TUNDEV:-}" ] || return 0
-  if command -v nohup >/dev/null 2>&1; then
-    env TUNDEV="$TUNDEV" VPNGATEWAY="${VPNGATEWAY:-}" nohup "$0" --probe-sync-apply >/dev/null 2>&1 &
-  else
-    env TUNDEV="$TUNDEV" VPNGATEWAY="${VPNGATEWAY:-}" "$0" --probe-sync-apply >/dev/null 2>&1 &
-  fi
+  stop_probe_host_route_warmup || return 0
+  env TUNDEV="$TUNDEV" VPNGATEWAY="${VPNGATEWAY:-}" /usr/bin/perl -e 'setpgrp(0, 0); $SIG{HUP} = "IGNORE"; exec @ARGV or exit 127' -- "$helper_dir/script-wrapper.sh" --probe-sync-apply </dev/null >/dev/null 2>&1 &
   warmup_pid=$!
   if [ -n "$warmup_pid" ]; then
+    warmup_meta=$(LC_ALL=C TZ=UTC0 /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 ps -p "$warmup_pid" -o uid=,lstart= 2>/dev/null | awk 'NR==1 && NF>=6 {printf "%%s\t%%s %%s %%s %%s %%s\n", $1, $2, $3, $4, $5, $6}')
+    if [ -n "$warmup_meta" ]; then
+      printf '%%s\t%%s\n' "$warmup_pid" "$warmup_meta" > "$probe_warmup_pid_file"
+    elif kill -0 "$warmup_pid" 2>/dev/null; then
+      printf '%%s\n' "$warmup_pid" > "$probe_warmup_pid_file"
+    fi
     printf 'vpnc_wrapper_probe_route_sync_async: apply %%s pid=%%s\n' "$TUNDEV" "$warmup_pid" >> "$log_file" 2>&1
   else
     printf 'vpnc_wrapper_probe_route_sync_async_failed: apply %%s\n' "$TUNDEV" >> "$log_file" 2>&1
@@ -1438,7 +1561,7 @@ remove_scutil_state() {
     printf 'remove State:/Network/Service/%%s/DNS\n' "$scutil_service_id"
     printf 'remove State:/Network/Service/%%s/IPv4\n' "$scutil_service_id"
   } > "$cmd_file"
-  if scutil < "$cmd_file" >> "$log_file" 2>&1; then
+  if /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 scutil < "$cmd_file" >> "$log_file" 2>&1; then
     printf 'vpnc_wrapper_scutil_state: remove %%s %%s\n' "$shim_label" "$scutil_service_id" >> "$log_file" 2>&1
   else
     printf 'vpnc_wrapper_scutil_state_failed: remove %%s %%s\n' "$shim_label" "$scutil_service_id" >> "$log_file" 2>&1
@@ -1494,18 +1617,18 @@ log_snapshot() {
   {
     printf 'vpnc_wrapper_snapshot: %%s\n' "$label"
     printf 'vpnc_wrapper_scutil_dns_begin\n'
-    scutil --dns 2>&1 || true
+    /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 scutil --dns 2>&1 || true
     printf 'vpnc_wrapper_scutil_dns_end\n'
     if [ -n "$scutil_service_id" ]; then
       printf 'vpnc_wrapper_scutil_state_begin\n'
-      scutil <<EOF 2>&1 || true
+      /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 scutil <<EOF 2>&1 || true
 show State:/Network/Service/$scutil_service_id/DNS
 show State:/Network/Service/$scutil_service_id/IPv4
 EOF
       printf 'vpnc_wrapper_scutil_state_end\n'
     fi
     printf 'vpnc_wrapper_routes_begin\n'
-    netstat -rn -f inet 2>&1 || true
+    /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 netstat -rn -f inet 2>&1 || true
     printf 'vpnc_wrapper_routes_end\n'
     printf 'vpnc_wrapper_resolver_begin\n'
     if [ -d /etc/resolver ]; then
@@ -1588,7 +1711,9 @@ case "${reason:-}" in
   disconnect)
     restore_pac_proxy
     remove_vpn_gateway_route
-    sync_probe_host_routes remove
+    if stop_probe_host_route_warmup; then
+      sync_probe_host_routes remove
+    fi
     remove_public_bypass_shim
     remove_scutil_state
     clear_split_include_resolvers
@@ -3983,7 +4108,7 @@ func buildOpenConnectCommandPreviewWithProtocol(ocPath, server, protocol, script
 }
 
 func findOpenConnectPID() (int, error) {
-	out, err := execCommandOpenConnect("pgrep", "-x", "openconnect").Output()
+	out, err := runCmdOutputWithTimeout(execCommandOpenConnect("pgrep", "-x", "openconnect"), openConnectProbeCmdTimeout)
 	if err != nil {
 		var exitError *exec.ExitError
 		if errors.As(err, &exitError) && exitError.ExitCode() == 1 && len(out) == 0 && len(exitError.Stderr) == 0 {
@@ -4018,7 +4143,14 @@ type openConnectProcess struct {
 }
 
 func listOpenConnectProcesses() ([]openConnectProcess, error) {
-	out, err := execCommandOpenConnect("ps", "-ww", "-axo", "pid=,command=").Output()
+	return listOpenConnectProcessesWithTimeout(openConnectProbeCmdTimeout)
+}
+
+func listOpenConnectProcessesWithTimeout(timeout time.Duration) ([]openConnectProcess, error) {
+	if timeout <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	out, err := runCmdOutputWithTimeout(execCommandOpenConnect("ps", "-ww", "-axo", "pid=,command="), timeout)
 	if err != nil {
 		return nil, fmt.Errorf("inspect openconnect processes: %w", err)
 	}
@@ -4190,7 +4322,7 @@ func ResolveSessionInterface(current CurrentSession) string {
 }
 
 func findOpenConnectInterface(pid int) string {
-	out, err := execCommandOpenConnect("ifconfig").Output()
+	out, err := runCmdOutputWithTimeout(execCommandOpenConnect("ifconfig"), openConnectProbeCmdTimeout)
 	if err != nil {
 		return ""
 	}
@@ -4258,7 +4390,7 @@ func findOpenConnectInterfaceFromLog(logPath string) string {
 }
 
 func isVPNInterface(iface string) bool {
-	out, err := execCommandOpenConnect("ifconfig", iface).Output()
+	out, err := runCmdOutputWithTimeout(execCommandOpenConnect("ifconfig", iface), openConnectProbeCmdTimeout)
 	if err != nil {
 		return false
 	}
@@ -4347,6 +4479,20 @@ func ensureSudoCredentials() error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+func ensureSudoCredentialsNonInteractive(timeout time.Duration) error {
+	if os.Geteuid() == 0 {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = openConnectProbeCmdTimeout
+	}
+	cmd := execCommandOpenConnect("sudo", "-n", "true")
+	if err := runCmdWithTimeout(cmd, timeout); err == nil {
+		return nil
+	}
+	return fmt.Errorf("sudo credentials are not cached; run `sudo -v` in an interactive shell and retry")
 }
 
 func elevatedCommand(mode string, args ...string) (string, []string) {
@@ -4489,12 +4635,12 @@ func signalOpenConnectPID(pid int, signal string, mode string, helperSocketPath 
 		return helperSignal(defaultHelperConfigForSocket(helperSocketPath), pid, signal)
 	}
 	if mode == PrivilegedModeSudo {
-		if err := ensureSudoCredentials(); err != nil {
+		if err := ensureSudoCredentialsNonInteractive(openConnectProbeCmdTimeout); err != nil {
 			return fmt.Errorf("sudo authentication: %w", err)
 		}
 	}
 	execName, execArgs := elevatedCommand(mode, "kill", signal, fmt.Sprintf("%d", pid))
-	return execCommandOpenConnect(execName, execArgs...).Run()
+	return runCmdWithTimeout(execCommandOpenConnect(execName, execArgs...), openConnectSignalCmdTimeout)
 }
 
 func execCommandContext(ctx context.Context, name string, args ...string) *exec.Cmd {

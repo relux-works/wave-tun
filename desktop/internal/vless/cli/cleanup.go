@@ -23,15 +23,34 @@ import (
 )
 
 var (
-	cleanupProcessListFunc = func() ([]byte, error) {
-		cmd := exec.Command("/bin/ps", "-axo", "pid=,uid=,lstart=,command=")
-		cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC0")
-		return cmd.CombinedOutput()
-	}
+	cleanupProcessListFunc                        = defaultCleanupProcessList
 	cleanupIdentityFunc, cleanupSignalFunc        = processidentity.Read, syscall.Kill
 	cleanupQueryHelperFunc, cleanupStopHelperFunc = vpncore.QueryProcessStatus, vpncore.StopProcess
 	cleanupGraceTimeout, cleanupPSRowRE           = 3 * time.Second, regexp.MustCompile(`^\s*(\d+)\s+(\d+)\s+([A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})\s+(\S.*?)\s*$`)
 )
+
+func defaultCleanupProcessList() ([]byte, error) {
+	return runBoundedCleanupProcessList(context.Background())
+}
+
+func runBoundedCleanupProcessList(parent context.Context) ([]byte, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/ps", "-ww", "-axo", "pid=,uid=,lstart=,command=")
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC0")
+	cmd.WaitDelay = 500 * time.Millisecond
+	return cmd.CombinedOutput()
+}
+
+func cleanupProcessListWithContext(parent context.Context) ([]byte, error) {
+	if fmt.Sprintf("%p", cleanupProcessListFunc) != fmt.Sprintf("%p", defaultCleanupProcessList) {
+		return cleanupProcessListFunc()
+	}
+	return runBoundedCleanupProcessList(parent)
+}
 
 type cleanupProcTarget struct {
 	pid   int
@@ -84,8 +103,8 @@ func (a *App) cleanupAfterIdle(ctx context.Context, configPath string) error {
 }
 func (a *App) preStartCleanup(ctx context.Context, cfg config.ProjectConfig) {
 	dirs := cleanupCacheDirs(cfg)
-	clearRuntimeStateFiles(dirs, true)
-	if !hasLiveWaveTunTunnel(dirs) && (len(discoverUserlandWaveTunTargets(dirs)) > 0 || slices.ContainsFunc(dirs, func(d string) bool {
+	clearRuntimeStateFiles(ctx, dirs, true, false)
+	if !hasLiveWaveTunTunnel(dirs) && (len(discoverUserlandWaveTunTargets(ctx, dirs)) > 0 || slices.ContainsFunc(dirs, func(d string) bool {
 		return fileExists(filepath.Join(d, "active-stack.json")) || fileExists(session.CurrentPath(d)) || fileExists(openconnect.CurrentPath(d))
 	})) {
 		_, _, _ = a.executeCleanup(ctx, cfg, true)
@@ -98,11 +117,14 @@ func (a *App) executeCleanup(ctx context.Context, cfg config.ProjectConfig, stop
 		dn, derr := checkOrStopRecordedTunnels(dirs, true, cleanupGraceTimeout)
 		remaining, errs = hn+dn, append(errs, herr, derr)
 	}
+	restoreErr := restoreIdleHostStateCLI(ctx)
 	if remaining == 0 && !hasLiveWaveTunTunnel(dirs) {
-		stopOrphanedUserlandWaveTun(dirs, cleanupGraceTimeout)
-		defer clearRuntimeStateFiles(dirs, false)
+		stopOrphanedUserlandWaveTun(ctx, dirs, cleanupGraceTimeout)
+		if restoreErr == nil {
+			clearRuntimeStateFiles(ctx, dirs, false, stopTunnels)
+		}
 	}
-	return remaining, helperOK, errors.Join(append(errs, restoreIdleHostStateCLI(ctx))...)
+	return remaining, helperOK, errors.Join(append(errs, restoreErr)...)
 }
 func checkOrStopRecordedTunnels(dirs []string, stop bool, grace time.Duration) (int, error) {
 	rem, errs := 0, []error(nil)
@@ -158,8 +180,8 @@ func targetAlive(t cleanupProcTarget) bool {
 	comm, start, err := cleanupIdentityFunc(t.pid)
 	return err == nil && processidentity.Matches(comm, start, t.comm, t.start, "")
 }
-func stopOrphanedUserlandWaveTun(dirs []string, grace time.Duration) {
-	targets := discoverUserlandWaveTunTargets(dirs)
+func stopOrphanedUserlandWaveTun(ctx context.Context, dirs []string, grace time.Duration) {
+	targets := discoverUserlandWaveTunTargets(ctx, dirs)
 	if len(targets) == 0 {
 		return
 	}
@@ -176,7 +198,7 @@ func stopOrphanedUserlandWaveTun(dirs []string, grace time.Duration) {
 		}
 	}
 }
-func discoverUserlandWaveTunTargets(dirs []string) []cleanupProcTarget {
+func discoverUserlandWaveTunTargets(ctx context.Context, dirs []string) []cleanupProcTarget {
 	seen, out := map[int]bool{os.Getpid(): true}, []cleanupProcTarget(nil)
 	for _, dir := range dirs {
 		if cur, err := session.LoadCurrent(dir); err == nil {
@@ -187,7 +209,7 @@ func discoverUserlandWaveTunTargets(dirs []string) []cleanupProcTarget {
 			}
 		}
 	}
-	raw, err := cleanupProcessListFunc()
+	raw, err := cleanupProcessListWithContext(ctx)
 	if err != nil {
 		return out
 	}
@@ -229,17 +251,52 @@ func hasLiveWaveTunTunnel(dirs []string) bool {
 	r, _ := checkOrStopRecordedTunnels(dirs, false, 0)
 	return r > 0
 }
-func clearRuntimeStateFiles(dirs []string, legacyOnly bool) {
+func clearRuntimeStateFiles(ctx context.Context, dirs []string, legacyOnly, clearStackState bool) {
 	for _, d := range dirs {
 		pats := []string{filepath.Join(d, "watchdog-*"), filepath.Join(d, "runtime", "watchdog-*"), filepath.Join(d, "awg-dead-endpoints.json"), filepath.Join(d, "awg-dead-servers.json"), filepath.Join(d, "awg-lkg-*.json")}
-		if !legacyOnly {
-			pats = append(pats, filepath.Join(d, "active-stack.json"), session.CurrentPath(d), openconnect.CurrentPath(d))
-		}
 		for _, pat := range pats {
 			matches, _ := filepath.Glob(pat)
 			for _, m := range matches {
 				_ = os.Remove(m)
 			}
 		}
+		if legacyOnly {
+			continue
+		}
+		// Dispatch conditional locked removal by record provider type so a VLESS
+		// record is never evaluated as OpenConnect (or vice versa) and live/connecting
+		// replacements published concurrently are always preserved.
+		if oc, err := openconnect.LoadCurrent(d); err == nil && (oc.Server != "" || oc.Script != "" || strings.EqualFold(oc.ProcessComm, "openconnect")) {
+			_ = openconnect.ClearCurrentIfInactive(d)
+		} else {
+			clearLegacySessionIfInactive(ctx, d)
+		}
+		if clearStackState {
+			_ = os.Remove(filepath.Join(d, "active-stack.json"))
+		}
+	}
+}
+
+func clearLegacySessionIfInactive(ctx context.Context, cacheDir string) {
+	if !fileExists(session.CurrentPath(cacheDir)) {
+		return
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	unlock, err := acquireLegacySessionLock(lockCtx, cacheDir)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	if oc, ocErr := openconnect.LoadCurrent(cacheDir); ocErr == nil && (oc.Server != "" || oc.Script != "" || strings.EqualFold(oc.ProcessComm, "openconnect")) {
+		return
+	}
+	current, err := session.LoadCurrent(cacheDir)
+	if err != nil {
+		return
+	}
+	alive, _, err := session.SessionAlive(current)
+	if err == nil && !alive {
+		_ = os.Remove(session.CurrentPath(cacheDir))
 	}
 }

@@ -458,9 +458,9 @@ func loadConfig(configPath string) (config.ProjectConfig, error) {
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		if configPath == "" {
-			return config.ProjectConfig{}, errors.New("no config found; run `vless-tun init` first or pass --config")
+			return config.ProjectConfig{}, errors.New("no config found; run `wave-tun init` first or pass --config")
 		}
-		return config.ProjectConfig{}, fmt.Errorf("%s does not exist; run `vless-tun init --config %s` first", configPath, configPath)
+		return config.ProjectConfig{}, fmt.Errorf("%s does not exist; run `wave-tun init --config %s` first", configPath, configPath)
 	}
 	return config.ProjectConfig{}, err
 }

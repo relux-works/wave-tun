@@ -357,7 +357,7 @@ func statusCommandsForClaims(claims []Claim) []string {
 		var command string
 		switch claim.Engine {
 		case EngineVLESS:
-			command = "vless-tun status"
+			command = "wave-tun status"
 		case EngineOpenConnect:
 			command = "openconnect-tun status"
 		}

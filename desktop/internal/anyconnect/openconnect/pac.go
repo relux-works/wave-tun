@@ -254,7 +254,7 @@ pac_log() {
 }
 
 pac_listing() {
-  pac_listed=$("$pac_networksetup" -listallnetworkservices < /dev/null 2>/dev/null) || return 1
+  pac_listed=$(/usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 3 "$pac_networksetup" -listallnetworkservices < /dev/null 2>/dev/null) || return 1
   printf '%s\n' "$pac_listed" | sed -e 1d -e '/^$/d'
 }
 
@@ -335,7 +335,7 @@ pac_stop_server() {
   case "$pac_pid" in
     ''|*[!0-9]*) ;;
     *)
-      case "$(ps -p "$pac_pid" -o command= 2>/dev/null)" in
+      case "$(/usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 ps -ww -p "$pac_pid" -o command= 2>/dev/null)" in
         *` + PACServeCommand + `*) kill "$pac_pid" 2>/dev/null && pac_log "server_stopped $pac_pid" ;;
       esac
       ;;
@@ -441,13 +441,13 @@ restore_pac_proxy() {
     fi
     pac_ok=1
     if [ -n "$pac_prev_url" ] && [ "$pac_prev_url" != "(null)" ]; then
-      "$pac_networksetup" -setautoproxyurl "$pac_svc" "$pac_prev_url" < /dev/null >> "$log_file" 2>&1 || pac_ok=0
+      /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 3 "$pac_networksetup" -setautoproxyurl "$pac_svc" "$pac_prev_url" < /dev/null >> "$log_file" 2>&1 || pac_ok=0
     fi
     case "$pac_prev_enabled" in
       Yes) pac_state=on ;;
       *) pac_state=off ;;
     esac
-    "$pac_networksetup" -setautoproxystate "$pac_svc" "$pac_state" < /dev/null >> "$log_file" 2>&1 || pac_ok=0
+    /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 3 "$pac_networksetup" -setautoproxystate "$pac_svc" "$pac_state" < /dev/null >> "$log_file" 2>&1 || pac_ok=0
     if [ "$pac_ok" = 1 ]; then
       pac_log "restore $pac_svc $pac_state"
     else

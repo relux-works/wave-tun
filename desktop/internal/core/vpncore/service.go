@@ -84,7 +84,7 @@ func InspectService(cfg ServiceConfig) (ServiceStatus, error) {
 }
 
 func inspectExactService(cfg ServiceConfig) (ServiceStatus, error) {
-	return inspectExactServiceWithTimeout(cfg, rpcResponseTimeoutVPNCore)
+	return inspectExactServiceWithTimeout(cfg, cfg.effectiveTimeout())
 }
 
 func inspectExactServiceWithTimeout(cfg ServiceConfig, timeout time.Duration) (ServiceStatus, error) {

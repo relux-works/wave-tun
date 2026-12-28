@@ -521,14 +521,14 @@ func TestReconnectReconcilesUncertainStartBeforeRestore(t *testing.T) {
 			record: incompleteRecord, wantEvents: "stop,start", wantErr: "left alone"},
 		{name: "B4 no record, stopped through its own handle", returned: replacement, startErr: errors.New("exited"), checks: []outcome{running, gone},
 			record: noRecord, wantEvents: "stop,start,stop-handle,start"},
-		{name: "B4 handle stop fails, recorded for vless-tun stop", returned: replacement, startErr: errors.New("exited"), checks: []outcome{running},
+		{name: "B4 handle stop fails, recorded for wave-tun stop", returned: replacement, startErr: errors.New("exited"), checks: []outcome{running},
 			record: noRecord, stopErr: errors.New("helper refused the signal"), wantSaves: 1,
-			wantEvents: "stop,start,stop-handle", wantErr: "it is now recorded, stop it with `vless-tun stop`"},
+			wantEvents: "stop,start,stop-handle", wantErr: "it is now recorded, stop it with `wave-tun stop`"},
 		{name: "B4 handle stop and record write fail", returned: replacement, startErr: errors.New("exited"), checks: []outcome{running},
 			record: noRecord, stopErr: errors.New("helper refused the signal"), saveErr: errors.New("disk full"), wantSaves: 1,
 			wantEvents: "stop,start,stop-handle", wantErr: "could not be stopped (helper refused the signal)"},
 		{name: "own record, its stop fails", returned: replacement, startErr: errors.New("liveness unknown"), checks: []outcome{unknown},
-			record: ownRecord, stopErr: errors.New("timeout"), wantEvents: "stop,start,stop-record", wantErr: "it is recorded, stop it with `vless-tun stop`"},
+			record: ownRecord, stopErr: errors.New("timeout"), wantEvents: "stop,start,stop-record", wantErr: "it is recorded, stop it with `wave-tun stop`"},
 	}
 	guards := []any{sessionStoppedFunc, loadCurrentFunc, stopCurrentIfFunc, stopReturnedFunc, saveCurrentIfAbsentFunc}
 	t.Cleanup(func() {
@@ -671,12 +671,12 @@ func TestReconnectRecordedReplacementIsStoppableAndNeverOverwrites(t *testing.T)
 				}
 				return
 			}
-			if !strings.Contains(errb.String(), "vless-tun stop") {
+			if !strings.Contains(errb.String(), "wave-tun stop") {
 				t.Fatalf("no operator step in %q", errb.String())
 			}
 			out.Reset()
 			if code := New(&out, &errb).Run([]string{"stop", "--config", path}); code != 0 || !strings.Contains(out.String(), "replacement") {
-				t.Fatalf("vless-tun stop exit %d out %q err %q", code, out.String(), errb.String())
+				t.Fatalf("wave-tun stop exit %d out %q err %q", code, out.String(), errb.String())
 			}
 		})
 	}

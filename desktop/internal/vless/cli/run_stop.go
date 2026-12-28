@@ -60,6 +60,7 @@ type stopSessionResult struct {
 
 var stopCurrentSessionFunc = stopCurrentSession
 var startSessionFunc = session.Start
+var currentSessionStateCLI = currentSessionState
 var (
 	sessionStoppedFunc      = session.SessionStopped
 	loadCurrentFunc         = session.LoadCurrent
@@ -253,11 +254,11 @@ func (a *App) restorePreviousSession(cfg config.ProjectConfig, stopped []stopSes
 	}
 	prev := stopped[0].stopped
 	if len(stopped) != 1 || prev == nil || prev.Engine != config.EngineSingbox || prev.ConfigPath != previousTarget || !previousExisted || len(prev.Sidecars) != 0 || !prev.StartOptionsRecorded {
-		fmt.Fprintln(a.stderr, "the previous session was stopped and could not be restored automatically; start it with `vless-tun start`")
+		fmt.Fprintln(a.stderr, "the previous session was stopped and could not be restored automatically; start it with `wave-tun start`")
 		return
 	}
 	if err := writeRestoredConfigCLI(previousTarget, previousConfig); err != nil {
-		fmt.Fprintf(a.stderr, "restore previous config failed: %v; start it with `vless-tun start`\n", err)
+		fmt.Fprintf(a.stderr, "restore previous config failed: %v; start it with `wave-tun start`\n", err)
 		return
 	}
 	profile := model.Profile{ID: prev.ProfileID, Name: prev.ProfileName}
@@ -268,7 +269,7 @@ func (a *App) restorePreviousSession(cfg config.ProjectConfig, stopped []stopSes
 	opts := restoreStartOptions(cfg, prev)
 	restored, err := startSessionFunc(stopped[0].target.cacheDir, previousTarget, profile, opts)
 	if err != nil {
-		fmt.Fprintf(a.stderr, "restore of the previous session failed: %v; start it with `vless-tun start`\n", err)
+		fmt.Fprintf(a.stderr, "restore of the previous session failed: %v; start it with `wave-tun start`\n", err)
 		return
 	}
 	fmt.Fprintf(a.stderr, "previous session restored as %s (pid=%d, profile %s)\n", restored.ID, restored.PID, restored.ProfileName)
@@ -358,8 +359,8 @@ func (a *App) runStartCommand(commandName string, args []string) int {
 	}
 	defer unlock()
 
-	if current, state, alive, err := currentSessionState(cfg.CacheDir, launchCfg); err == nil && current != nil && alive {
-		fmt.Fprintf(a.stderr, "%s failed: vless-tun session %s is already %s (pid=%d)\n", commandName, current.ID, state, current.PID)
+	if current, state, alive, err := currentSessionStateCLI(cfg.CacheDir, launchCfg); err == nil && current != nil && alive {
+		fmt.Fprintf(a.stderr, "%s failed: wave-tun session %s is already %s (pid=%d)\n", commandName, current.ID, state, current.PID)
 		return 1
 	}
 
@@ -370,13 +371,13 @@ func (a *App) runStartCommand(commandName string, args []string) int {
 		return 1
 	}
 
-	if current, state, alive, err := currentSessionState(cfg.CacheDir, launchCfg); err == nil && current != nil && !alive {
+	if current, state, alive, err := currentSessionStateCLI(cfg.CacheDir, launchCfg); err == nil && current != nil && !alive {
 		if err := cleanupStaleCurrentSession(cfg.CacheDir, launchCfg); err != nil {
 			fmt.Fprintf(a.stderr, "%s failed: cleanup stale session: %v\n", commandName, err)
 			return 1
 		}
 	} else if err == nil && current != nil && alive {
-		fmt.Fprintf(a.stderr, "%s failed: vless-tun session %s is already %s (pid=%d)\n", commandName, current.ID, state, current.PID)
+		fmt.Fprintf(a.stderr, "%s failed: wave-tun session %s is already %s (pid=%d)\n", commandName, current.ID, state, current.PID)
 		return 1
 	}
 
@@ -393,7 +394,7 @@ func (a *App) runStartCommand(commandName string, args []string) int {
 		}
 	}
 
-	fmt.Fprintf(a.stdout, "started vless-tun session %s\n", started.ID)
+	fmt.Fprintf(a.stdout, "started wave-tun session %s\n", started.ID)
 	printProfileResolution(a.stdout, prepared)
 	fmt.Fprintf(a.stdout, "pid=%d profile=%s (%s)\n", started.PID, started.ProfileName, started.ProfileID)
 	fmt.Fprintf(a.stdout, "engine=%s\n", started.Engine)
@@ -408,7 +409,7 @@ func (a *App) runStartCommand(commandName string, args []string) int {
 	}
 	printSidecarStarts(a.stdout, started.Sidecars)
 	fmt.Fprintf(a.stdout, "log=%s\n", started.LogPath)
-	fmt.Fprintln(a.stdout, "use `vless-tun status` to inspect state and `vless-tun stop` to stop it")
+	fmt.Fprintln(a.stdout, "use `wave-tun status` to inspect state and `wave-tun stop` to stop it")
 	return 0
 }
 
@@ -548,7 +549,7 @@ func (a *App) runReconnectWithOptions(args []string, reuseActiveAWG bool) int {
 	if err != nil {
 		fmt.Fprintf(a.stderr, "reconnect failed: %v\n", err)
 		if serr := stopFailedReplacement(cfg.CacheDir, launch, started, err, *timeout); serr != nil {
-			fmt.Fprintf(a.stderr, "the replacement may still be running (%v); the previous session was not restored; inspect with `vless-tun status`\n", serr)
+			fmt.Fprintf(a.stderr, "the replacement may still be running (%v); the previous session was not restored; inspect with `wave-tun status`\n", serr)
 			return 1
 		}
 		a.restorePreviousSession(cfg, stoppedSessions, previousTarget, previousConfig, previousExisted)
@@ -556,7 +557,7 @@ func (a *App) runReconnectWithOptions(args []string, reuseActiveAWG bool) int {
 	}
 	a.maybeRefreshFailClosedOnStart(context.Background(), cfg)
 
-	fmt.Fprintf(a.stdout, "reconnected vless-tun session %s\n", started.ID)
+	fmt.Fprintf(a.stdout, "reconnected wave-tun session %s\n", started.ID)
 	printProfileResolution(a.stdout, prepared)
 	if len(stoppedSessions) == 0 {
 		fmt.Fprintln(a.stdout, "previous_session: none")
@@ -583,7 +584,7 @@ func (a *App) runReconnectWithOptions(args []string, reuseActiveAWG bool) int {
 	}
 	printSidecarStarts(a.stdout, started.Sidecars)
 	fmt.Fprintf(a.stdout, "log=%s\n", started.LogPath)
-	fmt.Fprintln(a.stdout, "use `vless-tun status` to inspect state and `vless-tun stop` to stop it")
+	fmt.Fprintln(a.stdout, "use `wave-tun status` to inspect state and `wave-tun stop` to stop it")
 	return 0
 }
 
@@ -620,24 +621,20 @@ func (a *App) runStop(args []string) int {
 
 	targets, err := sessionTargetsForConfig(*configPath, selectionOptions.Server)
 	if err != nil {
-		fmt.Fprintf(a.stderr, "stop failed: %v\n", err)
+		fmt.Fprintf(a.stderr, "stop failed: %v\n", stack.NewStopRefusal(selectionOptions.Server, err))
 		return 1
 	}
 	stoppedAny := false
 	for _, target := range targets {
 		unlock, lerr := acquireLegacySessionLock(context.Background(), target.cacheDir)
 		if lerr != nil {
-			fmt.Fprintf(a.stderr, "stop failed: %v\n", lerr)
+			fmt.Fprintf(a.stderr, "stop failed: %v\n", stack.NewStopRefusal(target.label, lerr))
 			return 1
 		}
 		stopped, state, err := stopCurrentSessionFunc(target.cacheDir, target.launch, *force, *timeout)
 		unlock()
 		if err != nil {
-			fmt.Fprintf(a.stderr, "stop failed")
-			if target.label != "" {
-				fmt.Fprintf(a.stderr, " for %s", target.label)
-			}
-			fmt.Fprintf(a.stderr, ": %v\n", err)
+			fmt.Fprintf(a.stderr, "stop failed: %v\n", stack.NewStopRefusal(target.label, err))
 			if stopped != nil && stopped.LogPath != "" {
 				fmt.Fprintf(a.stderr, "log=%s\n", stopped.LogPath)
 			}
@@ -656,7 +653,7 @@ func (a *App) runStop(args []string) int {
 	allStopped := selectionOptions.Server == "" || !anyOtherLegacySessionActive(*configPath, selectionOptions.Server)
 	if allStopped {
 		if err := a.cleanupAfterIdle(context.Background(), *configPath); err != nil {
-			fmt.Fprintf(a.stderr, "stop failed: restore host network state: %v\n", err)
+			fmt.Fprintf(a.stderr, "stop failed: %v\n", stack.NewStopRefusal(selectionOptions.Server, fmt.Errorf("restore host network state: %w", err)))
 			return 1
 		}
 	}
@@ -967,7 +964,7 @@ func probeSelectionPolicy(configPath, serverName, alias string, match *config.Pr
 	for _, target := range targets {
 		current, _, alive, err := currentSessionStateForSelection(target.cacheDir, target.launch)
 		if err != nil {
-			return profileSelectionPolicy{}, fmt.Errorf("inspect running vless-tun session in %s: %w", target.cacheDir, err)
+			return profileSelectionPolicy{}, fmt.Errorf("inspect running wave-tun session in %s: %w", target.cacheDir, err)
 		}
 		if !alive {
 			continue
@@ -1069,9 +1066,9 @@ func formatProfileSelectionError(cause error, profiles []model.Profile, selector
 		builder.WriteString("\n\nupdate the selected profile selector or transport in config")
 	}
 	if serverName != "" {
-		fmt.Fprintf(&builder, "\nor run: vless-tun list %s", serverName)
+		fmt.Fprintf(&builder, "\nor run: wave-tun list %s", serverName)
 	} else {
-		builder.WriteString("\nor run: vless-tun list")
+		builder.WriteString("\nor run: wave-tun list")
 	}
 	return errors.New(builder.String())
 }
@@ -1104,7 +1101,7 @@ func stopFailedReplacement(cacheDir string, launch config.PrivilegedLaunchConfig
 		if errors.Is(startErr, session.ErrNothingStarted) {
 			return nil
 		}
-		return errors.New("the failed start returned no session, so whether it left a process running is unknown; check `vless-tun status` and `vpn-core status`")
+		return errors.New("the failed start returned no session, so whether it left a process running is unknown; check `wave-tun status` and `vpn-core status`")
 	}
 	if stopped, err := sessionStoppedFunc(replacement); err == nil && stopped {
 		return nil
@@ -1121,10 +1118,10 @@ func stopFailedReplacement(cacheDir string, launch config.PrivilegedLaunchConfig
 	}
 	if err != nil {
 		if recorded {
-			return fmt.Errorf("replacement session %s (pid %d) may still be running and could not be stopped (%v); it is recorded, stop it with `vless-tun stop`", replacement.ID, replacement.PID, err)
+			return fmt.Errorf("replacement session %s (pid %d) may still be running and could not be stopped (%v); it is recorded, stop it with `wave-tun stop`", replacement.ID, replacement.PID, err)
 		}
 		if saveErr := saveCurrentIfAbsentFunc(cacheDir, replacement); saveErr == nil {
-			return fmt.Errorf("replacement session %s (pid %d) may still be running and could not be stopped (%v); it is now recorded, stop it with `vless-tun stop`", replacement.ID, replacement.PID, err)
+			return fmt.Errorf("replacement session %s (pid %d) may still be running and could not be stopped (%v); it is now recorded, stop it with `wave-tun stop`", replacement.ID, replacement.PID, err)
 		}
 		return fmt.Errorf("replacement session %s (pid %d) may still be running and could not be stopped (%v)", replacement.ID, replacement.PID, err)
 	}
@@ -1262,7 +1259,7 @@ func printStopResult(out io.Writer, label string, stopped *session.CurrentSessio
 	}
 	switch state {
 	case "stopped", "killed":
-		fmt.Fprintf(out, "%s vless-tun session %s (pid=%d)\n", state, stopped.ID, stopped.PID)
+		fmt.Fprintf(out, "%s wave-tun session %s (pid=%d)\n", state, stopped.ID, stopped.PID)
 	case "stale":
 		fmt.Fprintf(out, "cleared stale session %s (pid=%d)\n", stopped.ID, stopped.PID)
 	default:
