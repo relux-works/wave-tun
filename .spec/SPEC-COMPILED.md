@@ -1,14 +1,14 @@
 # WaveTun — Unified Compiled Specification
 
 - **Project ID:** `proj_cekgqm644n6agzx4q63hyyd5tu`
-- **Board Sequence (`board_seq`):** `546`
+- **Board Sequence (`board_seq`):** `570`
 - **Published Nodes:** `17` (`16` support edges)
 
 ## Table of Contents
 
 - **1. Root Axioms (Foundational Invariants)**
   - [`AXIOM-001` — AXIOM-001: WaveTun Safety, Ownership, and Empirical Evidence](./specs/AXIOM-001.md) (`accepted`)
-- **3. Normative Specifications (RFC 2119 / RFC 8174)**
+- **5. Normative Specifications (RFC 2119 / RFC 8174)**
   - [`SPEC-001` — SPEC-001: TLS Stream Diagnosis and TUN Stack Contract](./specs/SPEC-001.md) (`accepted`)
   - [`SPEC-002` — SPEC-002: Privileged Helper Lifecycle, Process Ownership, and Runtime Adoption](./specs/SPEC-002.md) (`accepted`)
   - [`SPEC-003` — SPEC-003: Composed Split-Horizon Routing, Loop-Free DNS, PAC, and SSH Transport Boundaries](./specs/SPEC-003.md) (`accepted`)
@@ -17,7 +17,7 @@
   - [`SPEC-006` — SPEC-006: Unified WaveTun Stack Coordinator, Thin Primitive Helper, Provider Plugins, and Diagnostics (doctor/trace)](./specs/SPEC-006.md) (`accepted`)
   - [`SPEC-007` — SPEC-007: Algebraic Composite Predicate DSL, Single-Source-of-Truth Config, and Agent-Facing Configurator Surface](./specs/SPEC-007.md) (`accepted`)
   - [`SPEC-008` — SPEC-008: Pluggable Auth Driver Protocol (wave-tun-auth-provider/v1) and Config-Driven OpenConnect Productization](./specs/SPEC-008.md) (`accepted`)
-- **7. Executable Conformance Suites**
+- **9. Executable Conformance Suites**
   - [`CONF-001` — CONF-001: TUN Stack Enum, MTU Bounds, and Byte-Verified TLS Stream Pattern Conformance Suite](./specs/CONF-001.md) (`accepted`)
   - [`CONF-002` — CONF-002: Privileged vpn-core RPC Auth, Digest Framing, Quarantine, Maintenance Lease, and Process Identity Conformance Suite](./specs/CONF-002.md) (`accepted`)
   - [`CONF-003` — CONF-003: Composed Split-Horizon DNS, Loop-Free Direct Resolver, PAC Rewrite, and SSH Transport Conformance Suite](./specs/CONF-003.md) (`accepted`)
@@ -57,7 +57,7 @@ Every derived `SPEC-*` MUST declare this accepted revision of `AXIOM-001` as dir
 
 ---
 
-## 3. Normative Specifications (RFC 2119 / RFC 8174)
+## 5. Normative Specifications (RFC 2119 / RFC 8174)
 
 ### SPEC-001: TLS Stream Diagnosis and TUN Stack Contract
 
@@ -445,7 +445,7 @@ Data model additions: `SourceConfig.Keychain` (`service`, `fallback_service`, `a
 
 ### SPEC-006: Unified WaveTun Stack Coordinator, Thin Primitive Helper, Provider Plugins, and Diagnostics (doctor/trace)
 
-- **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r3` (`rev_z4bmgrbumfdklmtzqtvwc5x3im`)
+- **Key:** `SPEC-006` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r7` (`rev_evmplv4zpaf4o72yeniccbtrne`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `CONF-006`, `SPEC-007`
 
@@ -472,7 +472,7 @@ This specification defines WaveTun's unified multi-tunnel stack coordinator (`de
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", "MAY", and "OPTIONAL" are interpreted per BCP 14 [RFC 2119] [RFC 8174].
 
 - **TW-UNIF-001 (decided):** `vpn-core` Protocol v2 MUST advertise `protocol_version: 2` and `capabilities: ["proc", "net", "pf", "bin"]`, exposing only thin OS privilege primitives (`proc.ensure`, `proc.stop`, `proc.status`, `net.dns`, `net.route`, `pf.anchor`, `bin.pin`) plus compatibility aliases (`SPEC-002`) so userland protocol, DSL, and routing evolutions never require root daemon reinstalls.
-- **TW-UNIF-002 (decided):** Protocol providers (`openconnect`, `vless`, `amnezia`) MUST run in unprivileged userland behind `TunnelProvider` (`Prepare`, `Start`, `Stop`, `Status`), with optional `FragmentProvider` (`Fragments`) and `Reconciler` (`Reconcile`) extensions. Overlay members (`role: "overlay"`) MUST prepare and start BEFORE egress members (`role: "egress"`) so overlay DNS/CIDR fragments are injected on first render; stopping MUST unwind in reverse order (`egress` before `overlay`).
+- **TW-UNIF-002 (decided):** Protocol providers (`openconnect`, `vless`, `amnezia`) MUST run in unprivileged userland behind `TunnelProvider` (`Prepare`, `Start`, `Stop`, `Status`), with optional `FragmentProvider` (`Fragments`) and `Reconciler` (`Reconcile`) extensions. Overlay members (`role: "overlay"`) MUST prepare and start BEFORE egress members (`role: "egress"`) so overlay DNS/CIDR fragments are injected on first render; stopping MUST unwind in reverse order (`egress` before `overlay`), MUST bound teardown and helper cleanup with deterministic `SIGTERM -> SIGKILL` escalation and orphan host-state fallback convergence, MUST clean tracked stale (`pid=0`/inactive) members on first stop, and MUST report teardown failures under `PROVIDER_STOP_FAILED` (NEVER `PROVIDER_START_FAILED`).
 - **TW-UNIF-003 (decided):** `OpenConnectProvider.Prepare()` and `authenticateWithSAML()` MUST execute `PreflightTools()` fail-fast BEFORE gateway DNS resolution, Order-B reconciliation, or CSD hostscan, verifying `openconnect`, `vpn-slice` (split-include), and `vpn-auth` (aggregate auth) exist and are not broken symlinks.
 - **TW-UNIF-004 (decided):** All server credentials and subscription secrets MUST reside in `AuthStore` (`mode="keychain"` with `record` or `mode="file"` with `0600` path); `config.json` MUST NOT store plaintext subscription URLs, passwords, or activation keys.
 - **TW-UNIF-005 (decided):** Each tunnel independently opts into health monitoring via `auto_reconnect: true` (hierarchical merge: `profile -> server -> root -> false`). `Coordinator.ReconnectMember()` MUST recover a failed member with bounded exponential backoff WITHOUT tearing down healthy sibling tunnels and WITHOUT resurrecting explicitly stopped (`down`/`stop`) members.
@@ -486,8 +486,8 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", "MAY", and "OPT
 
 ### Three-Valued Verdict Semantics
 - **Admit:** All selectors parse (`server` or `server/profile`), no duplicate servers or conflicting TUN egress members, all providers prepare/start cleanly, overlay fragments converge, and readiness probes pass.
-- **Refuse:** Deterministic `StackError{Code, Verdict:"Refuse", Phase, Member, Message, RolledBack}` emitted on validation/preflight/start/readiness failure, preserving healthy prior state or rolling back newly started members.
-- **Close:** `Stop`/`Down` stops target member(s) in reverse role order (`egress` before `overlay`), reconciles surviving sibling members cleanly, and marks manually stopped members ineligible for auto-reconnect.
+- **Refuse:** Deterministic `StackError{Code, Verdict:"Refuse", Phase, Member, Message, RolledBack}` emitted on validation/preflight/start/stop/readiness failure, preserving healthy prior state or rolling back newly started members.
+- **Close:** `Stop`/`Down` stops active and tracked-stale target member(s) in reverse role order (`egress` before `overlay`), reconciles surviving sibling members cleanly, and marks manually stopped members ineligible for auto-reconnect.
 
 ### Data Model
 - **Provider Interfaces:**
@@ -514,24 +514,25 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHOULD", "MAY", and "OPT
   8. `PROVIDER_START_FAILED` — provider launch failed (triggers reverse rollback).
   9. `READINESS_FAILED` — post-start DNS/tunnel readiness check timed out.
   10. `ROLLBACK_FAILED` — one or more rollback stops failed after a partial start error.
+  11. `PROVIDER_STOP_FAILED` — provider teardown, state persistence, or idle host-state restoration failed during `stop`, `down`, or `--replace` teardown.
 
 ## 5. Honest Threat Model, Security & Access Control Invariants
 
-- **Threats:** Stale repo-pointing `vpn-auth` symlink breaking post-reboot overlay startup after CSD hostscan; dual-TUN ownership conflict tearing down an active sibling; secrets leaking through `DoctorReport` (`AuthHealth` or `CoexistenceHealth` PAC snippets); watchdog resurrecting an operator-stopped tunnel; `NEFlowDivert` content filter wedging `mDNSResponder` UDP queriers (`EAGAIN`).
-- **Invariants:** `Configuration` passed to `diag.Doctor` MUST carry only redacted auth status metadata — zero raw secrets, passwords, cookies, or PAC URLs with credentials. `OpenConnectProvider.Prepare` fails fast on missing/dangling `vpn-auth` before any network/CSD step. `doctor` and `trace` MUST NEVER invoke mutating RPCs or OS commands.
+- **Threats:** Stale repo-pointing `vpn-auth` symlink breaking post-reboot overlay startup after CSD hostscan; dual-TUN ownership conflict tearing down an active sibling; secrets leaking through `DoctorReport` (`AuthHealth` or `CoexistenceHealth` PAC snippets); watchdog resurrecting an operator-stopped tunnel; `NEFlowDivert` content filter wedging `mDNSResponder` UDP queriers (`EAGAIN`); hung OpenConnect disconnect helper or network-switch `scutil`/`ps` stall stranding degraded overlay state.
+- **Invariants:** `Configuration` passed to `diag.Doctor` MUST carry only redacted auth status metadata — zero raw secrets, passwords, cookies, or PAC URLs with credentials. `OpenConnectProvider.Prepare` fails fast on missing/dangling `vpn-auth` before any network/CSD step. `doctor` and `trace` MUST NEVER invoke mutating RPCs or OS commands. OpenConnect stop MUST NOT re-signal `-TERM` mid-grace when helper mode already delivered `-TERM`, MUST bound probe commands and helper escalation, and MUST fail closed if fallback host-state cleanup fails.
 
 ## 6. Conformance Matrix, Vector Suites & Mutation/Race Gates
 
-- **Executable Suite:** `CONF-006` (`desktop/internal/stack/*_test.go`, `desktop/internal/diag/*_test.go`, `desktop/internal/vless/cli/stack_cmd_test.go`, `desktop/internal/vless/cli/doctor_trace_test.go`, `desktop/internal/vless/cli/reconcile_test.go`, `desktop/internal/vless/cli/config_tunnel_watchdog_test.go`, `desktop/internal/anyconnect/openconnect/tools_test.go`), executed by `TOOL-007` (`go test -race -count=1 ./...`).
-- **Positive Vectors:** Overlay-before-egress ordering, reverse stop unwinding, partial-start rollback, hot-toggle `up`/`down` with sibling reconciliation, sibling-safe exponential backoff reconnect, self-contained `doctor` `ToolHealth` under minimal `PATH="/usr/bin:/bin"`, `CoexistenceHealth` `NEFlowDivert` detection & PAC redaction, and `trace` multi-layer verdict synthesis.
-- **Negative Vectors:** 100% coverage of all 10 `StackError` refusal codes, dangling `vpn-auth` symlink fail-fast before hostscan, repo-tree symlink flagged `self_contained=false`, manual-stop suppression of auto-reconnect, and zero-`Deps` `doctor` proving no accidental host I/O.
+- **Executable Suite:** `CONF-006` (`desktop/internal/stack/*_test.go`, `desktop/internal/diag/*_test.go`, `desktop/internal/vless/cli/stack_cmd_test.go`, `desktop/internal/vless/cli/doctor_trace_test.go`, `desktop/internal/vless/cli/reconcile_test.go`, `desktop/internal/vless/cli/config_tunnel_watchdog_test.go`, `desktop/internal/anyconnect/openconnect/tools_test.go`, `desktop/internal/anyconnect/openconnect/session_cleanup_test.go`), executed by `TOOL-007` (`go test -race -count=1 ./...`).
+- **Positive Vectors:** Overlay-before-egress ordering, reverse stop unwinding, bounded OpenConnect teardown with hung-helper `SIGTERM -> SIGKILL` escalation and stale tracked overlay convergence on first stop, partial-start rollback, hot-toggle `up`/`down` with sibling reconciliation, sibling-safe exponential backoff reconnect, self-contained `doctor` `ToolHealth` under minimal `PATH="/usr/bin:/bin"`, `CoexistenceHealth` `NEFlowDivert` detection & PAC redaction, and `trace` multi-layer verdict synthesis.
+- **Negative Vectors:** 100% coverage of all 11 `StackError` refusal codes (including `PROVIDER_STOP_FAILED` across stop/down/replace teardown failures), fail-closed OpenConnect fallback cleanup error, bounded probe timeout, dangling `vpn-auth` symlink fail-fast before hostscan, repo-tree symlink flagged `self_contained=false`, manual-stop suppression of auto-reconnect, and zero-`Deps` `doctor` proving no accidental host I/O.
 - **Gates:** `go vet ./...`, `go test -race -count=1 ./...` on `work-mac`, read-only `env PATH="/usr/bin:/bin" wave-tun doctor` across hosts, and `axiloom validate --strict` (`0/0`).
 
 ---
 
 ### SPEC-007: Algebraic Composite Predicate DSL, Single-Source-of-Truth Config, and Agent-Facing Configurator Surface
 
-- **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r3` (`rev_bprznqyl4upenhfn257sd7bifm`)
+- **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r4` (`rev_uvnmi45i5aju5tfpofy6iapq2a`)
 - **Grounded On:** `SPEC-006`
 - **Supports:** `CONF-007`
 
@@ -760,7 +761,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "M
 
 ---
 
-## 7. Executable Conformance Suites
+## 9. Executable Conformance Suites
 
 ### CONF-001: TUN Stack Enum, MTU Bounds, and Byte-Verified TLS Stream Pattern Conformance Suite
 
@@ -849,7 +850,7 @@ Executing Harness: `TOOL-007` (`go test -race -count=1`).
 
 ### CONF-006: Unified Stack Coordinator, Sibling-Safe Auto-Reconnect, Tool Preflight, and Doctor/Trace Diagnostics Conformance Suite
 
-- **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_somsmivu5zk7qcw3cttysxs7tm`)
+- **Key:** `CONF-006` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r3` (`rev_qffzilnwxus2gbzzdchoecnygi`)
 - **Grounded On:** `SPEC-006`
 
 # CONF-006: Unified Stack Coordinator, Sibling-Safe Auto-Reconnect, Tool Preflight, and Doctor/Trace Diagnostics Conformance Suite
@@ -858,15 +859,15 @@ Governing Specification: `SPEC-006` (`TW-UNIF-001`..`TW-UNIF-006`).
 Executing Harness: `TOOL-007` (`go test -race -count=1`).
 
 ## Vector Inventory
-- **Positive Vectors:** Overlay-before-egress startup ordering, reverse stop unwinding, partial-start rollback, `up`/`down` hot-toggle with sibling reconciliation, sibling-safe exponential-backoff auto-reconnect, `OpenConnectProvider.Prepare` tool preflight, read-only `doctor` `ToolHealth` & `CoexistenceHealth` (`NEFlowDivert` detection + PAC redaction), and multi-layer `trace` synthesis.
-- **Negative Vectors (100% refusal coverage):** All 10 `StackError` codes (`STACK_EMPTY`, `STACK_INVALID_SELECTOR`, `STACK_MEMBER_UNKNOWN`, `STACK_DUPLICATE_SERVER`, `STACK_TUN_CONFLICT`, `PROVIDER_UNAVAILABLE`, `PROVIDER_PREPARE_FAILED`, `PROVIDER_START_FAILED`, `READINESS_FAILED`, `ROLLBACK_FAILED`), broken `vpn-auth` symlink fail-fast before hostscan, repo-tree symlink flagged `self_contained=false`, manual-stop auto-reconnect suppression, and zero-`Deps` `doctor` zero-I/O check.
+- **Positive Vectors:** Overlay-before-egress startup ordering, reverse stop unwinding, bounded OpenConnect teardown with hung-helper escalation and stale tracked overlay convergence on first stop, partial-start rollback, `up`/`down` hot-toggle with sibling reconciliation, sibling-safe exponential-backoff auto-reconnect, `OpenConnectProvider.Prepare` tool preflight, read-only `doctor` `ToolHealth` & `CoexistenceHealth` (`NEFlowDivert` detection + PAC redaction), and multi-layer `trace` synthesis.
+- **Negative Vectors (100% refusal coverage):** All 11 `StackError` codes (`STACK_EMPTY`, `STACK_INVALID_SELECTOR`, `STACK_MEMBER_UNKNOWN`, `STACK_DUPLICATE_SERVER`, `STACK_TUN_CONFLICT`, `PROVIDER_UNAVAILABLE`, `PROVIDER_PREPARE_FAILED`, `PROVIDER_START_FAILED`, `PROVIDER_STOP_FAILED`, `READINESS_FAILED`, `ROLLBACK_FAILED`), fail-closed OpenConnect fallback cleanup error, bounded probe timeout, broken `vpn-auth` symlink fail-fast before hostscan, repo-tree symlink flagged `self_contained=false`, manual-stop auto-reconnect suppression, and zero-`Deps` `doctor` zero-I/O check.
 - **Execution Command:** `go test -race -count=1 ./desktop/internal/stack ./desktop/internal/diag ./desktop/internal/anyconnect/openconnect ./desktop/internal/vless/cli`
 
 ---
 
 ### CONF-007: Algebraic Predicate DSL Parser, Sing-Box Logical Compiler, Acyclic Catalog, and Configurator Surface Conformance Suite
 
-- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r1` (`rev_7svpklijh5ehvz3jna3kmvgc7y`)
+- **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r2` (`rev_kuk77e27gkdv3p6ptycpvv7spe`)
 - **Grounded On:** `SPEC-007`
 
 # CONF-007: Algebraic Predicate DSL Parser, Sing-Box Logical Compiler, Acyclic Catalog, and Configurator Surface Conformance Suite

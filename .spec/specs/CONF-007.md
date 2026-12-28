@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=CONF-007 type=conformance state=accepted rev_no=1 rev_id=rev_7svpklijh5ehvz3jna3kmvgc7y -->
+<!-- axiloom-spec-sync: key=CONF-007 type=conformance state=accepted rev_no=2 rev_id=rev_kuk77e27gkdv3p6ptycpvv7spe -->
 
-> **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_7svpklijh5ehvz3jna3kmvgc7y`)
+> **Key:** `CONF-007` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_kuk77e27gkdv3p6ptycpvv7spe`)
 > **Grounded On:** [SPEC-007](./SPEC-007.md)
 
 # CONF-007: Algebraic Predicate DSL Parser, Sing-Box Logical Compiler, Acyclic Catalog, and Configurator Surface Conformance Suite
