@@ -1499,6 +1499,89 @@ resolver_owned_or_absent() {
   head -n 1 "$target" 2>/dev/null | grep -Eq '^# Added by openconnect-tun (DNS shim($| \([[:print:]]+\)$)|public bypass$)'
 }
 
+domain_was_pre_base_safe() {
+  [ -n "${1:-}" ] && [ -n "${pre_base_owned_domains:-}" ] && [ ! -L "$pre_base_owned_domains" ] && [ -f "$pre_base_owned_domains" ] && grep -Fqx -- "$1" "$pre_base_owned_domains"
+}
+
+resolver_is_strict_vpnslice_file() {
+  target=$1
+  [ ! -L "$target" ] && [ -f "$target" ] && [ -r "$target" ] && [ -s "$target" ] || return 1
+  expected_dns="${INTERNAL_IP4_DNS:-} ${INTERNAL_IP6_DNS:-} ${shim_nameservers:-}"
+  /usr/bin/perl -MSocket=inet_pton,AF_INET,AF_INET6 -e '
+    use strict;
+    use warnings;
+    my ($path, $allowed_raw) = @ARGV;
+    exit 1 if !defined($path) || -l $path || !-f $path;
+    sub canon_ip {
+      my ($ip) = @_;
+      return undef if !defined($ip) || $ip eq "";
+      if ($ip =~ /^\d+\.\d+\.\d+\.\d+$/) {
+        return undef if $ip =~ /(?:^|\.)0\d/;
+        my $b = inet_pton(AF_INET, $ip);
+        return defined($b) ? "4:$b" : undef;
+      }
+      if ($ip =~ /\./) {
+        return undef if $ip =~ /[:.]0\d/;
+      }
+      my $b = inet_pton(AF_INET6, $ip);
+      return defined($b) ? "6:$b" : undef;
+    }
+    my %%allowed;
+    for my $tok (split /\s+/, (defined($allowed_raw) ? $allowed_raw : "")) {
+      next if $tok eq "";
+      my $c = canon_ip($tok);
+      $allowed{$c} = 1 if defined $c;
+    }
+    exit 1 unless scalar(keys %%allowed) > 0;
+    open(my $fh, "<", $path) or exit 1;
+    my $ok = 0;
+    while (my $line = <$fh>) {
+      $line =~ s/\r?\n\z//;
+      exit 1 unless $line =~ /^nameserver ([^[:space:]]+)$/;
+      my $c = canon_ip($1);
+      exit 1 unless defined($c) && $allowed{$c};
+      $ok++;
+    }
+    close($fh) or exit 1;
+    exit($ok > 0 ? 0 : 1);
+  ' -- "$target" "$expected_dns" 2>/dev/null
+}
+
+resolver_safe_to_write() {
+  domain=$1
+  target=$2
+  if resolver_owned_or_absent "$target"; then
+    return 0
+  fi
+  if domain_was_pre_base_safe "$domain" && resolver_is_strict_vpnslice_file "$target"; then
+    return 0
+  fi
+  return 1
+}
+
+snapshot_pre_base_resolver_ownership() {
+  snapshot_dir="${helper_dir:-/tmp}"
+  [ ! -L "$snapshot_dir" ] && [ -d "$snapshot_dir" ] || snapshot_dir="/tmp"
+  pre_base_owned_domains=$(mktemp "$snapshot_dir/openconnect-tun-prebase.XXXXXX") || return 0
+  if [ -L /private/etc/resolver ]; then
+    return 0
+  fi
+  if [ -e /private/etc/resolver ] && [ ! -d /private/etc/resolver ]; then
+    return 0
+  fi
+  [ -n "$shim_domains" ] || return 0
+  printf '%%s\n' "$shim_domains" | while IFS= read -r domain; do
+    [ -n "$domain" ] || continue
+    case "$domain" in
+      */*|..|.) continue ;;
+    esac
+    resolver_path="/private/etc/resolver/$domain"
+    if resolver_owned_or_absent "$resolver_path"; then
+      printf '%%s\n' "$domain" >> "$pre_base_owned_domains"
+    fi
+  done
+}
+
 apply_dns_shim() {
   [ "$use_scutil_state" = "1" ] && return 0
   [ -n "$shim_label" ] || return 0
@@ -1511,18 +1594,20 @@ apply_dns_shim() {
       */*|..|.) continue ;;
     esac
     resolver_path="/private/etc/resolver/$domain"
-    if ! resolver_owned_or_absent "$resolver_path"; then
+    if ! resolver_safe_to_write "$domain" "$resolver_path"; then
       printf 'vpnc_wrapper_resolver_skip_foreign: %%s\n' "$domain" >> "$log_file" 2>&1
       printf '1\n' > "$conflict_flag"
       continue
     fi
-    tmp_path=$(mktemp "/tmp/openconnect-tun-resolver.XXXXXX") || exit 1
-    {
-      printf '# Added by openconnect-tun DNS shim (%%s)\n' "$shim_label"
-      printf 'nameserver %%s\n' $shim_nameservers
-    } > "$tmp_path"
-    if [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ] && resolver_owned_or_absent "$resolver_path"; then
-      mv "$tmp_path" "$resolver_path"
+    tmp_path=$(mktemp "/private/etc/resolver/.openconnect-tun-resolver.XXXXXX") || {
+      printf '1\n' > "$conflict_flag"
+      continue
+    }
+    if {
+      printf '# Added by openconnect-tun DNS shim (%%s)\n' "$shim_label" &&
+        printf 'nameserver %%s\n' $shim_nameservers
+    } > "$tmp_path" && chmod 0644 "$tmp_path" && [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ] && resolver_safe_to_write "$domain" "$resolver_path" && mv "$tmp_path" "$resolver_path"; then
+      :
     else
       rm -f "$tmp_path"
       printf '1\n' > "$conflict_flag"
@@ -1554,13 +1639,12 @@ apply_public_bypass_shim() {
       printf 'vpnc_wrapper_resolver_skip_foreign: %%s\n' "$domain" >> "$log_file" 2>&1
       continue
     fi
-    tmp_path=$(mktemp "/tmp/openconnect-tun-public-resolver.XXXXXX") || exit 1
-    {
-      printf '# Added by openconnect-tun public bypass\n'
-      printf 'nameserver %%s\n' $public_nameservers
-    } > "$tmp_path"
-    if [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ] && resolver_owned_or_absent "$resolver_path"; then
-      mv "$tmp_path" "$resolver_path"
+    tmp_path=$(mktemp "/private/etc/resolver/.openconnect-tun-public-resolver.XXXXXX") || continue
+    if {
+      printf '# Added by openconnect-tun public bypass\n' &&
+        printf 'nameserver %%s\n' $public_nameservers
+    } > "$tmp_path" && chmod 0644 "$tmp_path" && [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ] && resolver_owned_or_absent "$resolver_path" && mv "$tmp_path" "$resolver_path"; then
+      :
     else
       rm -f "$tmp_path"
     fi
@@ -1665,6 +1749,9 @@ clear_split_include_resolvers() {
   if [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ]; then
     printf '%%s\n' "$shim_domains" | while IFS= read -r domain; do
       [ -n "$domain" ] || continue
+      case "$domain" in
+        */*|..|.) continue ;;
+      esac
       resolver_path="/private/etc/resolver/$domain"
       [ ! -L "$resolver_path" ] && [ -f "$resolver_path" ] || continue
       if head -n 1 "$resolver_path" 2>/dev/null | grep -Eq '^# Added by openconnect-tun (DNS shim($| \([[:print:]]+\)$)|public bypass$)'; then
@@ -1747,12 +1834,23 @@ fi
   printf 'vpnc_wrapper_env_end\n'
 } >> "$log_file" 2>&1
 
+pre_base_owned_domains=""
+cleanup_pre_base_snapshot() {
+  if [ -n "${pre_base_owned_domains:-}" ]; then
+    rm -f "$pre_base_owned_domains"
+  fi
+}
+trap cleanup_pre_base_snapshot EXIT
+
 log_snapshot before
 case "${reason:-}" in
   pre-init)
     capture_default_route
     capture_public_nameservers
     [ "$diag_probes_enabled" = "1" ] && log_probe_snapshot
+    ;;
+  connect)
+    snapshot_pre_base_resolver_ownership
     ;;
 esac
 if [ -n "$vpn_slice_pycompat" ]; then

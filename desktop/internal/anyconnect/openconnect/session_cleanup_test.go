@@ -983,6 +983,224 @@ func TestTerminateSessionHelpersVerifiesIdentityAndPreservesEPERM(t *testing.T) 
 			t.Fatal("readConnectConvergenceState must NOT report DNSShimSeen=true on foreign resolver conflict")
 		}
 	})
+
+	t.Run("vpnc_wrapper_adopts_fresh_vpnslice_resolvers_and_preserves_preexisting_foreign_and_symlinks", func(t *testing.T) {
+		script := scriptDiagnosticsWrapperScript(
+			filepath.Join(t.TempDir(), "session.log"),
+			"/usr/bin/true",
+			&supplementalResolverSpec{
+				Label:                "split-include",
+				Domains:              []string{"corp.example", "svc.example"},
+				Nameservers:          []string{"198.51.100.53", "2001:db8::53"},
+				BypassDomains:        []string{"bypass.example"},
+				ManageSearchResolver: false,
+			},
+			"",
+			nil,
+			nil,
+		)
+		fnIdx := strings.Index(script, "ensure_private_resolver_dir()")
+		endIdx := strings.Index(script, "apply_scutil_state()")
+		if fnIdx < 0 || endIdx <= fnIdx {
+			t.Fatal("failed to locate resolver helpers in wrapper script")
+		}
+		helpers := script[fnIdx:endIdx]
+
+		// 1. Positive: resolver dir is empty before connect; base script (vpn-slice) writes raw
+		// unmarked 'nameserver <ip>' files matching VPN DNS; apply_dns_shim adopts & marks them.
+		// Non-shim bypass.example unmarked file is NOT adopted (strictly marker/absent only).
+		posRoot := t.TempDir()
+		posResolverDir := filepath.Join(posRoot, "resolver")
+		if err := os.MkdirAll(posResolverDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		posLog := filepath.Join(posRoot, "pos.log")
+		posHelpers := strings.ReplaceAll(helpers, "/private/etc/resolver", posResolverDir)
+		posHarness := fmt.Sprintf(`
+helper_dir=%q
+use_scutil_state=0
+shim_label=split-include
+shim_domains='corp.example
+svc.example'
+shim_nameservers='198.51.100.53'
+INTERNAL_IP4_DNS='198.51.100.53'
+INTERNAL_IP6_DNS='2001:db8::53'
+bypass_domains='bypass.example'
+log_file=%q
+pre_base_owned_domains=""
+trap 'if [ -n "$pre_base_owned_domains" ]; then rm -f "$pre_base_owned_domains"; fi' EXIT
+backup_search_resolver() { :; }
+restore_search_resolver() { :; }
+sanitize_search_resolver() { :; }
+load_public_nameservers() { printf '192.0.2.53\n'; }
+%s
+snapshot_pre_base_resolver_ownership
+# Simulate vpn-slice creating unmarked raw nameserver files during connect:
+printf 'nameserver 198.51.100.53\n' > %q/corp.example
+printf 'nameserver 198.51.100.53\nnameserver 2001:0db8::53\n' > %q/svc.example
+apply_dns_shim
+apply_public_bypass_shim
+`, posRoot, posLog, posHelpers, posResolverDir, posResolverDir)
+		if out, err := exec.Command("/bin/sh", "-c", posHarness).CombinedOutput(); err != nil {
+			t.Fatalf("positive vpn-slice adoption harness failed: %v\n%s", err, out)
+		}
+		if matches, _ := filepath.Glob(filepath.Join(posRoot, "openconnect-tun-prebase.*")); len(matches) != 0 {
+			t.Fatalf("expected pre-base snapshot temp file to be cleaned on EXIT, left: %v", matches)
+		}
+		if matches, _ := filepath.Glob(filepath.Join(posResolverDir, ".openconnect-tun-*")); len(matches) != 0 {
+			t.Fatalf("expected zero stray resolver temp files, left: %v", matches)
+		}
+		for _, dom := range []string{"corp.example", "svc.example"} {
+			p := filepath.Join(posResolverDir, dom)
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatalf("stat adopted %s: %v", dom, err)
+			}
+			if info.Mode().Perm() != 0o644 {
+				t.Fatalf("adopted %s mode = %o, want 0644", dom, info.Mode().Perm())
+			}
+			got, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("read adopted %s: %v", dom, err)
+			}
+			wantPrefix := "# Added by openconnect-tun DNS shim (split-include)\n"
+			if !strings.HasPrefix(string(got), wantPrefix) || !strings.Contains(string(got), "nameserver 198.51.100.53\n") {
+				t.Fatalf("adopted %s content = %q, want marker prefix + nameserver", dom, got)
+			}
+		}
+		if got, err := os.ReadFile(filepath.Join(posResolverDir, "bypass.example")); err != nil || !strings.HasPrefix(string(got), "# Added by openconnect-tun public bypass\n") {
+			t.Fatalf("created bypass.example = %q (err=%v), want public bypass marker", got, err)
+		}
+		posLogRaw, err := os.ReadFile(posLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(posLogRaw), "vpnc_wrapper_dns_shim: apply split-include") || strings.Contains(string(posLogRaw), "vpnc_wrapper_dns_shim_conflict") || strings.Contains(string(posLogRaw), "vpnc_wrapper_resolver_skip_foreign") {
+			t.Fatalf("positive vpn-slice adoption emitted conflict/skip or missed apply:\n%s", posLogRaw)
+		}
+		convPos := filepath.Join(posRoot, "conv.log")
+		if err := os.WriteFile(convPos, append([]byte("vpnc_wrapper_reason: connect\n"), posLogRaw...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if cs, err := readConnectConvergenceState(convPos); err != nil || !cs.DNSShimSeen {
+			t.Fatalf("expected DNSShimSeen=true after vpn-slice adoption, got %+v err=%v", cs, err)
+		}
+
+		// 2. Negative: pre-existing unmarked foreign regular file BEFORE base runs (even if strictly
+		// matching VPN DNS), pre/post symlinks, malformed IPv4/IPv6, unexpected DNS IP, non-vpnslice
+		// custom file, and unmarked bypass domain MUST all be skipped fail-closed.
+		negRoot := t.TempDir()
+		negResolverDir := filepath.Join(negRoot, "resolver")
+		if err := os.MkdirAll(negResolverDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		preForeign := filepath.Join(negResolverDir, "pre-foreign.example")
+		const preForeignBody = "nameserver 198.51.100.53\n"
+		if err := os.WriteFile(preForeign, []byte(preForeignBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		symTarget := filepath.Join(negRoot, "target.txt")
+		const symTargetBody = "nameserver 192.0.2.99\n"
+		if err := os.WriteFile(symTarget, []byte(symTargetBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(symTarget, filepath.Join(negResolverDir, "symlink.example")); err != nil {
+			t.Fatal(err)
+		}
+		negLog := filepath.Join(negRoot, "neg.log")
+		negHelpers := strings.ReplaceAll(helpers, "/private/etc/resolver", negResolverDir)
+		negHarness := fmt.Sprintf(`
+helper_dir=%q
+use_scutil_state=0
+shim_label=split-include
+shim_domains='pre-foreign.example
+symlink.example
+post-symlink.example
+bad-ipv4.example
+bad-ipv6-short.example
+bad-ipv6-wide.example
+bad-ipv6-mapped.example
+bad-ipv6-mapped-zero.example
+unexpected-dns.example
+custom-non-vpnslice.example'
+shim_nameservers='198.51.100.53'
+INTERNAL_IP4_DNS='198.51.100.53'
+INTERNAL_IP6_DNS='2001:db8::53 ::ffff:198.51.100.53'
+bypass_domains='bypass-foreign.example'
+log_file=%q
+pre_base_owned_domains=""
+trap 'if [ -n "$pre_base_owned_domains" ]; then rm -f "$pre_base_owned_domains"; fi' EXIT
+backup_search_resolver() { :; }
+restore_search_resolver() { :; }
+sanitize_search_resolver() { :; }
+load_public_nameservers() { printf '192.0.2.53\n'; }
+%s
+snapshot_pre_base_resolver_ownership
+# Simulate symlink dropped AFTER snapshot on a pre-base-absent domain:
+ln -s %q %q/post-symlink.example
+# Simulate malformed IPv4/IPv6 & non-VPN DNS files dropped AFTER snapshot:
+printf 'nameserver 999.0.0.1\n' > %q/bad-ipv4.example
+printf 'nameserver 2001:db8\n' > %q/bad-ipv6-short.example
+printf 'nameserver 2001:db8:12345::1\n' > %q/bad-ipv6-wide.example
+printf 'nameserver ::ffff:999.0.0.1\n' > %q/bad-ipv6-mapped.example
+printf 'nameserver ::ffff:198.51.100.0053\n' > %q/bad-ipv6-mapped-zero.example
+printf 'nameserver 192.0.2.88\n' > %q/unexpected-dns.example
+# Simulate non-vpnslice custom file dropped after snapshot (contains option/comment):
+printf '# Third-party tool\nnameserver 198.51.100.53\nport 5353\n' > %q/custom-non-vpnslice.example
+# Simulate unmarked file dropped on bypass domain (must NOT be adopted):
+printf 'nameserver 198.51.100.53\n' > %q/bypass-foreign.example
+apply_dns_shim
+apply_public_bypass_shim
+`, negRoot, negLog, negHelpers, symTarget, negResolverDir, negResolverDir, negResolverDir, negResolverDir, negResolverDir, negResolverDir, negResolverDir, negResolverDir, negResolverDir)
+		if out, err := exec.Command("/bin/sh", "-c", negHarness).CombinedOutput(); err != nil {
+			t.Fatalf("negative foreign/symlink harness failed: %v\n%s", err, out)
+		}
+		if got, err := os.ReadFile(preForeign); err != nil || string(got) != preForeignBody {
+			t.Fatalf("pre-existing foreign regular resolver was mutated: %q (err=%v)", got, err)
+		}
+		if got, err := os.ReadFile(symTarget); err != nil || string(got) != symTargetBody {
+			t.Fatalf("symlink target was mutated: %q (err=%v)", got, err)
+		}
+		for dom, wantBody := range map[string]string{
+			"bad-ipv4.example":             "nameserver 999.0.0.1\n",
+			"bad-ipv6-short.example":       "nameserver 2001:db8\n",
+			"bad-ipv6-wide.example":        "nameserver 2001:db8:12345::1\n",
+			"bad-ipv6-mapped.example":      "nameserver ::ffff:999.0.0.1\n",
+			"bad-ipv6-mapped-zero.example": "nameserver ::ffff:198.51.100.0053\n",
+			"unexpected-dns.example":       "nameserver 192.0.2.88\n",
+			"bypass-foreign.example":       "nameserver 198.51.100.53\n",
+			"custom-non-vpnslice.example":  "# Third-party tool\nnameserver 198.51.100.53\nport 5353\n",
+		} {
+			if got, err := os.ReadFile(filepath.Join(negResolverDir, dom)); err != nil || string(got) != wantBody {
+				t.Fatalf("untrusted file %s was overwritten: %q (err=%v)", dom, got, err)
+			}
+		}
+		negLogRaw, err := os.ReadFile(negLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			"vpnc_wrapper_resolver_skip_foreign: pre-foreign.example",
+			"vpnc_wrapper_resolver_skip_foreign: symlink.example",
+			"vpnc_wrapper_resolver_skip_foreign: post-symlink.example",
+			"vpnc_wrapper_resolver_skip_foreign: bad-ipv4.example",
+			"vpnc_wrapper_resolver_skip_foreign: bad-ipv6-short.example",
+			"vpnc_wrapper_resolver_skip_foreign: bad-ipv6-wide.example",
+			"vpnc_wrapper_resolver_skip_foreign: bad-ipv6-mapped.example",
+			"vpnc_wrapper_resolver_skip_foreign: bad-ipv6-mapped-zero.example",
+			"vpnc_wrapper_resolver_skip_foreign: unexpected-dns.example",
+			"vpnc_wrapper_resolver_skip_foreign: custom-non-vpnslice.example",
+			"vpnc_wrapper_resolver_skip_foreign: bypass-foreign.example",
+			"vpnc_wrapper_dns_shim_conflict: split-include",
+		} {
+			if !strings.Contains(string(negLogRaw), want) {
+				t.Fatalf("negative harness log missing %q:\n%s", want, negLogRaw)
+			}
+		}
+		if strings.Contains(string(negLogRaw), "vpnc_wrapper_dns_shim: apply split-include") {
+			t.Fatalf("negative harness must NOT emit apply marker:\n%s", negLogRaw)
+		}
+	})
 }
 
 func TestStopStaleSessionPreservesRecordOnCleanupFailureForRetry(t *testing.T) {
