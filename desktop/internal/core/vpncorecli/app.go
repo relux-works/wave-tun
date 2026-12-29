@@ -306,7 +306,7 @@ func (a *App) runStatus(args []string) int {
 
 func (a *App) runDaemon(args []string) int {
 	fs := flag.NewFlagSet("_daemon", flag.ContinueOnError)
-	fs.SetOutput(a.stderr)
+	fs.SetOutput(io.Discard)
 	cfg := vpncore.DefaultServiceConfig()
 	socketPath := fs.String("socket", cfg.SocketPath, "VPN core socket path")
 	clientUID := fs.Int("client-uid", os.Getuid(), "Client uid")
@@ -314,15 +314,16 @@ func (a *App) runDaemon(args []string) int {
 	binarySHA256 := fs.String("binary-sha256", "", "Installed vpn-core binary sha256")
 	manifestSHA256 := fs.String("manifest-sha256", "", "Installed manifest sha256")
 	if err := fs.Parse(args); err != nil {
+		vpncore.WriteDaemonStartFailure(a.stderr, "invalid_args")
 		return 2
 	}
 	if fs.NArg() != 0 || !lowercaseSHA256CLI.MatchString(*binarySHA256) || !lowercaseSHA256CLI.MatchString(*manifestSHA256) {
-		fmt.Fprintln(a.stderr, "daemon requires valid --binary-sha256 and --manifest-sha256 values and no positional arguments")
+		vpncore.WriteDaemonStartFailure(a.stderr, "invalid_args")
 		return 2
 	}
 	cfg.SocketPath = *socketPath
 	if err := vpncore.RunDaemon(cfg, *clientUID, *clientGID, *binarySHA256, *manifestSHA256); err != nil {
-		fmt.Fprintf(a.stderr, "daemon failed: %v\n", err)
+		vpncore.WriteDaemonStartFailure(a.stderr, vpncore.ClassifyDaemonStartError(err))
 		return 1
 	}
 	return 0

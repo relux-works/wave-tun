@@ -324,6 +324,13 @@ func (a *App) runRun(args []string) int {
 	return a.runStartCommand("run", args)
 }
 
+func rootStackLockPath(configPath string, fallback config.ProjectConfig) string {
+	if rootCfg, err := loadConfig(configPath); err == nil && strings.TrimSpace(rootCfg.CacheDir) != "" {
+		return filepath.Join(strings.TrimSpace(rootCfg.CacheDir), "active-stack.json")
+	}
+	return stackStateLockPath(fallback, cleanupCacheDirs(fallback))
+}
+
 func (a *App) runStartCommand(commandName string, args []string) int {
 	if handled, code := a.maybeStackStart(args); handled {
 		return code
@@ -352,39 +359,79 @@ func (a *App) runStartCommand(commandName string, args []string) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	unlock, lockErr := acquireLegacySessionLock(ctx, cfg.CacheDir)
-	if lockErr != nil {
-		fmt.Fprintf(a.stderr, "%s failed: %v\n", commandName, lockErr)
-		return 1
+	// Serialize every legacy activation path on the same root active-stack lock
+	// used by stack Coordinator and destructive cleanup (Lock A -> Lock B order).
+	stackLockPath := rootStackLockPath(options.configPath, cfg)
+	cleanupCfg := cfg
+	if rootCfg, rerr := loadConfig(options.configPath); rerr == nil {
+		cleanupCfg = rootCfg
 	}
-	defer unlock()
-
-	if current, state, alive, err := currentSessionStateCLI(cfg.CacheDir, launchCfg); err == nil && current != nil && alive {
-		fmt.Fprintf(a.stderr, "%s failed: wave-tun session %s is already %s (pid=%d)\n", commandName, current.ID, state, current.PID)
-		return 1
-	}
-
-	a.preStartCleanup(ctx, cfg)
-	prepared, err := a.prepareStartContext(ctx, cfg, options)
-	if err != nil {
-		fmt.Fprintf(a.stderr, "%s failed: %v\n", commandName, err)
-		return 1
-	}
-
-	if current, state, alive, err := currentSessionStateCLI(cfg.CacheDir, launchCfg); err == nil && current != nil && !alive {
-		if err := cleanupStaleCurrentSession(cfg.CacheDir, launchCfg); err != nil {
-			fmt.Fprintf(a.stderr, "%s failed: cleanup stale session: %v\n", commandName, err)
-			return 1
+	var started session.CurrentSession
+	var prepared preparedStart
+	exitResult := 0
+	if stackLockErr := stack.WithStateLock(ctx, stackLockPath, func() error {
+		unlock, lockErr := acquireLegacySessionLock(ctx, cfg.CacheDir)
+		if lockErr != nil {
+			fmt.Fprintf(a.stderr, "%s failed: %v\n", commandName, lockErr)
+			exitResult = 1
+			return nil
 		}
-	} else if err == nil && current != nil && alive {
-		fmt.Fprintf(a.stderr, "%s failed: wave-tun session %s is already %s (pid=%d)\n", commandName, current.ID, state, current.PID)
+		defer unlock()
+
+		if current, state, alive, err := currentSessionStateCLI(cfg.CacheDir, launchCfg); err == nil && current != nil && alive {
+			fmt.Fprintf(a.stderr, "%s failed: wave-tun session %s is already %s (pid=%d)\n", commandName, current.ID, state, current.PID)
+			exitResult = 1
+			return nil
+		}
+
+		if err := a.preStartCleanupLocked(ctx, cleanupCfg, stackLockPath); err != nil {
+			fmt.Fprintf(a.stderr, "%s failed: %v\n", commandName, err)
+			exitResult = 1
+			return nil
+		}
+		var prepErr error
+		prepared, prepErr = a.prepareStartContext(ctx, cfg, options)
+		if prepErr != nil {
+			fmt.Fprintf(a.stderr, "%s failed: %v\n", commandName, prepErr)
+			exitResult = 1
+			return nil
+		}
+		if warning := proxyDNSTransportWarning(cfg, prepared.engine); warning != "" {
+			fmt.Fprintf(a.stderr, "warning: %s\n", warning)
+		}
+
+		if current, state, alive, err := currentSessionStateCLI(cfg.CacheDir, launchCfg); err == nil && current != nil && !alive {
+			if err := cleanupStaleCurrentSession(cfg.CacheDir, launchCfg); err != nil {
+				fmt.Fprintf(a.stderr, "%s failed: cleanup stale session: %v\n", commandName, err)
+				exitResult = 1
+				return nil
+			}
+		} else if err == nil && current != nil && alive {
+			fmt.Fprintf(a.stderr, "%s failed: wave-tun session %s is already %s (pid=%d)\n", commandName, current.ID, state, current.PID)
+			exitResult = 1
+			return nil
+		}
+
+		if err := ensureCacheSlotVacantBeforeStart(cfg.CacheDir); err != nil {
+			fmt.Fprintf(a.stderr, "%s failed: %v\n", commandName, err)
+			exitResult = 1
+			return nil
+		}
+
+		var startErr error
+		started, startErr = a.startPreparedContext(ctx, cfg, prepared)
+		if startErr != nil {
+			fmt.Fprintf(a.stderr, "%s failed: %v\n", commandName, startErr)
+			exitResult = 1
+			return nil
+		}
+		return nil
+	}); stackLockErr != nil {
+		fmt.Fprintf(a.stderr, "%s failed: %v\n", commandName, stackLockErr)
 		return 1
 	}
-
-	started, err := a.startPreparedContext(ctx, cfg, prepared)
-	if err != nil {
-		fmt.Fprintf(a.stderr, "%s failed: %v\n", commandName, err)
-		return 1
+	if exitResult != 0 {
+		return exitResult
 	}
 	a.maybeRefreshFailClosedOnStart(ctx, cfg)
 	if strings.TrimSpace(started.ProfileID) != "" && started.ProfileID != prepared.profile.ID {
@@ -450,110 +497,157 @@ func (a *App) runReconnectWithOptions(args []string, reuseActiveAWG bool) int {
 		fmt.Fprintf(a.stderr, "warning: %s\n", warning)
 	}
 
-	// Keep the config the running session was started from: rendering the
-	// replacement overwrites that file, and a refused start must be able to
-	// bring the previous session back.
-	previousTarget := cfg.SingboxConfigPath()
-	if *outputPath != "" {
-		previousTarget = *outputPath
-	}
-	// Snapshot every config file rendering may overwrite (the sing-box config and
-	// the Xray and AWG configs), so any refusal before the stop can put them back.
-	snaps, snapErr := snapshotFiles(previousTarget, cfg.XrayConfigPath(), cfg.AWGConfigPath())
-	if snapErr != nil {
-		fmt.Fprintf(a.stderr, "reconnect failed: %v\n", snapErr)
-		fmt.Fprintln(a.stderr, "running sessions were left untouched")
-		return 1
-	}
-	previousConfig, previousExisted := snaps[0].data, snaps[0].existed
-	refuseBeforeStop := func(err error) int {
-		fmt.Fprintf(a.stderr, "reconnect failed: %v\n", err)
-		fmt.Fprintln(a.stderr, "running sessions were left untouched")
-		if rerr := restoreFiles(snaps); rerr != nil {
-			fmt.Fprintf(a.stderr, "but restoring the previous config files failed: %v\n", rerr)
+	var (
+		prepared        preparedStart
+		stoppedSessions []stopSessionResult
+		started         session.CurrentSession
+		reconnectExit   int
+	)
+	// Serialize concurrent reconnects across snapshot, rendering, schema
+	// validation, stop, and launch under Lock A -> Lock B so two reconnects
+	// never clobber shared rendered config files between preflight and launch.
+	stackLockPath := rootStackLockPath(*configPath, cfg)
+	if stackLockErr := stack.WithStateLock(context.Background(), stackLockPath, func() error {
+		unlock, lockErr := acquireLegacySessionLock(context.Background(), cfg.CacheDir)
+		if lockErr != nil {
+			fmt.Fprintf(a.stderr, "reconnect failed: %v\n", lockErr)
+			reconnectExit = 1
+			return nil
 		}
-		return 1
-	}
-	// Resolve the launch mode once; the preflight and the start use the same
-	// mode, so a helper that appears or disappears in between cannot slip a
-	// config past the schema check.
-	launch := cfg.LaunchOrDefault()
-	launchMode, launchModeErr := resolveLaunchModeCLI(cfg.NetworkMode(), launch)
-	if launchModeErr != nil {
-		// Without a resolved mode the helper check cannot be done; stop nothing.
-		fmt.Fprintf(a.stderr, "reconnect failed: cannot resolve the launch mode: %v\n", launchModeErr)
-		fmt.Fprintln(a.stderr, "running sessions were left untouched")
-		return 1
-	}
-	launch.Mode = launchMode
+		defer unlock()
 
-	// Prepare the replacement before stopping anything: a refresh that drops the
-	// selected profile, or any render error, must leave the running tunnel alone.
-	prepared, err := a.prepareStart(cfg, startOptions{
-		configPath:      *configPath,
-		serverName:      selectionOptions.Server,
-		configProfile:   selectionOptions.Profile,
-		profileSelector: selectionOptions.Selector,
-		transport:       firstNonEmptyLocal(selectionOptions.Transport, *transport),
-		outputPath:      *outputPath,
-		refresh:         *refresh,
-		refreshSet:      true,
-		reuseActiveAWG:  reuseActiveAWG,
-	}.withEffectiveSelection(selection))
-	if err != nil {
-		return refuseBeforeStop(err)
-	}
-	if err := preflightReplacement(prepared); err != nil {
-		return refuseBeforeStop(err)
-	}
-	if err := preflightHelperSchema(launchMode, prepared); err != nil {
-		return refuseBeforeStop(err)
-	}
-
-	stoppedSessions, err := stopConfiguredSessions(*configPath, *force, *timeout)
-	if err != nil {
-		fmt.Fprintf(a.stderr, "reconnect failed: %v\n", err)
-		for _, result := range stoppedSessions {
-			if result.stopped != nil && result.stopped.LogPath != "" {
-				fmt.Fprintf(a.stderr, "log=%s\n", result.stopped.LogPath)
+		// Keep the config the running session was started from: rendering the
+		// replacement overwrites that file, and a refused start must be able to
+		// bring the previous session back.
+		previousTarget := cfg.SingboxConfigPath()
+		if *outputPath != "" {
+			previousTarget = *outputPath
+		}
+		// Snapshot every config file rendering may overwrite (the sing-box config and
+		// the Xray and AWG configs), so any refusal before the stop can put them back.
+		snaps, snapErr := snapshotFiles(previousTarget, cfg.XrayConfigPath(), cfg.AWGConfigPath())
+		if snapErr != nil {
+			fmt.Fprintf(a.stderr, "reconnect failed: %v\n", snapErr)
+			fmt.Fprintln(a.stderr, "running sessions were left untouched")
+			reconnectExit = 1
+			return nil
+		}
+		previousConfig, previousExisted := snaps[0].data, snaps[0].existed
+		refuseBeforeStop := func(err error) {
+			fmt.Fprintf(a.stderr, "reconnect failed: %v\n", err)
+			fmt.Fprintln(a.stderr, "running sessions were left untouched")
+			if rerr := restoreFiles(snaps); rerr != nil {
+				fmt.Fprintf(a.stderr, "but restoring the previous config files failed: %v\n", rerr)
 			}
+			reconnectExit = 1
 		}
-		return 1
-	}
+		// Resolve the launch mode once; the preflight and the start use the same
+		// mode, so a helper that appears or disappears in between cannot slip a
+		// config past the schema check.
+		launch := cfg.LaunchOrDefault()
+		launchMode, launchModeErr := resolveLaunchModeCLI(cfg.NetworkMode(), launch)
+		if launchModeErr != nil {
+			// Without a resolved mode the helper check cannot be done; stop nothing.
+			fmt.Fprintf(a.stderr, "reconnect failed: cannot resolve the launch mode: %v\n", launchModeErr)
+			fmt.Fprintln(a.stderr, "running sessions were left untouched")
+			reconnectExit = 1
+			return nil
+		}
+		launch.Mode = launchMode
 
-	proxyProbeAddr, proxyProbeTarget := startupProxyProbeSpec(cfg, prepared.engine)
-	startOpts := session.StartOptions{
-		Mode:                  cfg.NetworkMode(),
-		Engine:                prepared.engine,
-		BypassSuffixes:        cfg.BypassSuffixes(),
-		InterfaceName:         cfg.TunInterfaceName(),
-		TunAddresses:          cfg.TunAddresses(),
-		OverlayDNSActive:      prepared.renderOptions.OverlayDNS != nil,
-		OverlayDNSDomains:     overlayDNSDomains(prepared.renderOptions),
-		SystemDNSServers:      systemDNSServers(cfg),
-		ReadinessHosts:        startupReadinessHostsForConfig(cfg, prepared.renderOptions.TunnelIdent),
-		ProxyProbeAddr:        proxyProbeAddr,
-		ProxyProbeTarget:      proxyProbeTarget,
-		FlushWebKitNetworking: cfg.FlushWebKitNetworking(),
-		PrivilegedLaunch:      launch,
-		Sidecars:              prepared.sidecars,
-		LogMaxLines:           cfg.LogMaxLines(),
-		ResolvedServer:        prepared.resolvedServer(),
-		ResolvedAlias:         prepared.resolvedAlias(),
-		ResolvedName:          prepared.resolvedName(),
-		ResolvedID:            prepared.resolvedID(),
-		ResolutionReason:      prepared.resolution.Reason,
-		SnapshotFetchedAt:     prepared.snapshotFetchedAt,
-	}
-	started, err := startSessionFunc(cfg.CacheDir, prepared.target, prepared.profile, startOpts)
-	if err != nil {
-		fmt.Fprintf(a.stderr, "reconnect failed: %v\n", err)
-		if serr := stopFailedReplacement(cfg.CacheDir, launch, started, err, *timeout); serr != nil {
-			fmt.Fprintf(a.stderr, "the replacement may still be running (%v); the previous session was not restored; inspect with `wave-tun status`\n", serr)
-			return 1
+		// Prepare the replacement before stopping anything: a refresh that drops the
+		// selected profile, or any render error, must leave the running tunnel alone.
+		var prepErr error
+		prepared, prepErr = a.prepareStart(cfg, startOptions{
+			configPath:      *configPath,
+			serverName:      selectionOptions.Server,
+			configProfile:   selectionOptions.Profile,
+			profileSelector: selectionOptions.Selector,
+			transport:       firstNonEmptyLocal(selectionOptions.Transport, *transport),
+			outputPath:      *outputPath,
+			refresh:         *refresh,
+			refreshSet:      true,
+			reuseActiveAWG:  reuseActiveAWG,
+		}.withEffectiveSelection(selection))
+		if prepErr != nil {
+			refuseBeforeStop(prepErr)
+			return nil
 		}
-		a.restorePreviousSession(cfg, stoppedSessions, previousTarget, previousConfig, previousExisted)
+		if warning := proxyDNSTransportWarning(cfg, prepared.engine); warning != "" {
+			fmt.Fprintf(a.stderr, "warning: %s\n", warning)
+		}
+		if err := preflightReplacement(prepared); err != nil {
+			refuseBeforeStop(err)
+			return nil
+		}
+		if err := preflightHelperSchema(launchMode, prepared); err != nil {
+			refuseBeforeStop(err)
+			return nil
+		}
+
+		var stopErr error
+		stoppedSessions, stopErr = stopConfiguredSessions(*configPath, *force, *timeout)
+		if stopErr != nil {
+			fmt.Fprintf(a.stderr, "reconnect failed: %v\n", stopErr)
+			for _, result := range stoppedSessions {
+				if result.stopped != nil && result.stopped.LogPath != "" {
+					fmt.Fprintf(a.stderr, "log=%s\n", result.stopped.LogPath)
+				}
+			}
+			reconnectExit = 1
+			return nil
+		}
+		if err := ensureCacheSlotVacantBeforeStart(cfg.CacheDir); err != nil {
+			fmt.Fprintf(a.stderr, "reconnect failed: %v\n", err)
+			a.restorePreviousSession(cfg, stoppedSessions, previousTarget, previousConfig, previousExisted)
+			reconnectExit = 1
+			return nil
+		}
+
+		proxyProbeAddr, proxyProbeTarget := startupProxyProbeSpec(cfg, prepared.engine)
+		startOpts := session.StartOptions{
+			Mode:                  cfg.NetworkMode(),
+			Engine:                prepared.engine,
+			BypassSuffixes:        cfg.BypassSuffixes(),
+			InterfaceName:         cfg.TunInterfaceName(),
+			TunAddresses:          cfg.TunAddresses(),
+			OverlayDNSActive:      prepared.renderOptions.OverlayDNS != nil,
+			OverlayDNSDomains:     overlayDNSDomains(prepared.renderOptions),
+			SystemDNSServers:      systemDNSServers(cfg),
+			ReadinessHosts:        startupReadinessHostsForConfig(cfg, prepared.renderOptions.TunnelIdent),
+			ProxyProbeAddr:        proxyProbeAddr,
+			ProxyProbeTarget:      proxyProbeTarget,
+			FlushWebKitNetworking: cfg.FlushWebKitNetworking(),
+			PrivilegedLaunch:      launch,
+			Sidecars:              prepared.sidecars,
+			LogMaxLines:           cfg.LogMaxLines(),
+			ResolvedServer:        prepared.resolvedServer(),
+			ResolvedAlias:         prepared.resolvedAlias(),
+			ResolvedName:          prepared.resolvedName(),
+			ResolvedID:            prepared.resolvedID(),
+			ResolutionReason:      prepared.resolution.Reason,
+			SnapshotFetchedAt:     prepared.snapshotFetchedAt,
+		}
+		var startErr error
+		started, startErr = startSessionFunc(cfg.CacheDir, prepared.target, prepared.profile, startOpts)
+		if startErr != nil {
+			fmt.Fprintf(a.stderr, "reconnect failed: %v\n", startErr)
+			if serr := stopFailedReplacement(cfg.CacheDir, launch, started, startErr, *timeout); serr != nil {
+				fmt.Fprintf(a.stderr, "the replacement may still be running (%v); the previous session was not restored; inspect with `wave-tun status`\n", serr)
+				reconnectExit = 1
+				return nil
+			}
+			a.restorePreviousSession(cfg, stoppedSessions, previousTarget, previousConfig, previousExisted)
+			reconnectExit = 1
+			return nil
+		}
+		return nil
+	}); stackLockErr != nil {
+		fmt.Fprintf(a.stderr, "reconnect failed: %v\n", stackLockErr)
 		return 1
+	}
+	if reconnectExit != 0 {
+		return reconnectExit
 	}
 	a.maybeRefreshFailClosedOnStart(context.Background(), cfg)
 
@@ -625,26 +719,49 @@ func (a *App) runStop(args []string) int {
 		return 1
 	}
 	stoppedAny := false
-	for _, target := range targets {
-		unlock, lerr := acquireLegacySessionLock(context.Background(), target.cacheDir)
-		if lerr != nil {
-			fmt.Fprintf(a.stderr, "stop failed: %v\n", stack.NewStopRefusal(target.label, lerr))
-			return 1
-		}
-		stopped, state, err := stopCurrentSessionFunc(target.cacheDir, target.launch, *force, *timeout)
-		unlock()
-		if err != nil {
-			fmt.Fprintf(a.stderr, "stop failed: %v\n", stack.NewStopRefusal(target.label, err))
-			if stopped != nil && stopped.LogPath != "" {
-				fmt.Fprintf(a.stderr, "log=%s\n", stopped.LogPath)
+	flushWebKit := false
+	stopExit := 0
+	var fallbackCfg config.ProjectConfig
+	if len(targets) > 0 {
+		fallbackCfg.CacheDir = targets[0].cacheDir
+	}
+	stopLockPath := rootStackLockPath(*configPath, fallbackCfg)
+	if lockErr := stack.WithStateLock(context.Background(), stopLockPath, func() error {
+		for _, target := range targets {
+			unlock, lerr := acquireLegacySessionLock(context.Background(), target.cacheDir)
+			if lerr != nil {
+				fmt.Fprintf(a.stderr, "stop failed: %v\n", stack.NewStopRefusal(target.label, lerr))
+				stopExit = 1
+				return nil
 			}
-			return 1
+			stopped, state, err := stopCurrentSessionFunc(target.cacheDir, target.launch, *force, *timeout)
+			unlock()
+			if err != nil {
+				fmt.Fprintf(a.stderr, "stop failed: %v\n", stack.NewStopRefusal(target.label, err))
+				if stopped != nil && stopped.LogPath != "" {
+					fmt.Fprintf(a.stderr, "log=%s\n", stopped.LogPath)
+				}
+				stopExit = 1
+				return nil
+			}
+			if stopped == nil {
+				continue
+			}
+			stoppedAny = true
+			if stopped.StartOptionsRecorded {
+				flushWebKit = flushWebKit || stopped.FlushWebKitNetworking
+			} else if cfg, cfgErr := loadConfig(*configPath); cfgErr == nil {
+				flushWebKit = flushWebKit || resolveFlushWebKitForStop(cfg, selectionOptions.Server)
+			}
+			printStopResult(a.stdout, target.label, stopped, state)
 		}
-		if stopped == nil {
-			continue
-		}
-		stoppedAny = true
-		printStopResult(a.stdout, target.label, stopped, state)
+		return nil
+	}); lockErr != nil {
+		fmt.Fprintf(a.stderr, "stop failed: %v\n", stack.NewStopRefusal(selectionOptions.Server, lockErr))
+		return 1
+	}
+	if stopExit != 0 {
+		return stopExit
 	}
 
 	if !stoppedAny {
@@ -656,6 +773,7 @@ func (a *App) runStop(args []string) int {
 			fmt.Fprintf(a.stderr, "stop failed: %v\n", stack.NewStopRefusal(selectionOptions.Server, fmt.Errorf("restore host network state: %w", err)))
 			return 1
 		}
+		a.finalizeIdleStop(context.Background(), *configPath, stoppedAny, flushWebKit)
 	}
 	return 0
 }
@@ -1103,8 +1221,10 @@ func stopFailedReplacement(cacheDir string, launch config.PrivilegedLaunchConfig
 		}
 		return errors.New("the failed start returned no session, so whether it left a process running is unknown; check `wave-tun status` and `vpn-core status`")
 	}
-	if stopped, err := sessionStoppedFunc(replacement); err == nil && stopped {
-		return nil
+	if !errors.Is(startErr, session.ErrCleanupUnresolved) {
+		if stopped, err := sessionStoppedFunc(replacement); err == nil && stopped && len(replacement.DNSHandoffServers) == 0 {
+			return nil
+		}
 	}
 	record, err := loadCurrentFunc(cacheDir)
 	recorded := err == nil && session.SameSession(record, replacement)

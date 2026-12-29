@@ -159,6 +159,38 @@ state="$FAKE_NETWORKSETUP_STATE"
 printf '%s\n' "$*" >> "$state/calls.log"
 key() { printf '%s' "$1" | cksum | cut -d' ' -f1; }
 case "$1" in
+  -listnetworkserviceorder)
+    [ -f "$state/fail-list" ] && exit 1
+    if [ -f "$state/fail-list-once" ]; then rm -f "$state/fail-list-once"; exit 1; fi
+    if [ -f "$state/fail-list-partial" ]; then
+      echo "An asterisk (*) denotes that a network service is disabled."
+      echo "(1) Wi-Fi"
+      exit 1
+    fi
+    if [ -f "$state/service-order" ]; then
+      cat "$state/service-order"
+      exit 0
+    fi
+    echo "An asterisk (*) denotes that a network service is disabled."
+    idx=0
+    while IFS= read -r svc; do
+      [ -n "$svc" ] || continue
+      case "$svc" in
+        \**)
+          name="${svc#\*}"
+          printf '(*) %s\n(Hardware Port: %s, Device: en%d)\n\n' "$name" "$name" "$idx"
+          ;;
+        *)
+          idx=$((idx + 1))
+          dev="en$idx"
+          if [ -f "$state/virtual-services" ] && grep -Fxq "$svc" "$state/virtual-services"; then
+            dev=""
+          fi
+          printf '(%d) %s\n(Hardware Port: %s, Device: %s)\n\n' "$idx" "$svc" "$svc" "$dev"
+          ;;
+      esac
+    done < "$state/services"
+    ;;
   -listallnetworkservices)
     [ -f "$state/fail-list" ] && exit 1
     if [ -f "$state/fail-list-once" ]; then rm -f "$state/fail-list-once"; exit 1; fi
@@ -1031,5 +1063,108 @@ func TestUpstreamPACRetainsLastGoodScriptAfterCacheExpiry(t *testing.T) {
 	_ = fetch()
 	if calls.Load() != 2 {
 		t.Fatal("failed fetch was not cached")
+	}
+}
+
+func TestPACApplyTargetsOnlyPhysicalServicesSkippingVirtualVPNs(t *testing.T) {
+	host := newFakeProxyHost(t)
+	host.setServices("Wi-Fi", "USB 10/100/1000 LAN", "*Bluetooth PAN", "VirtualVPN", "OverlayTUN")
+	if err := os.WriteFile(filepath.Join(host.dir, "virtual-services"), []byte("VirtualVPN\nOverlayTUN\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	host.seed("VirtualVPN", "http://virtual.example/wpad.pac", "No")
+	host.seed("OverlayTUN", "(null)", "No")
+
+	spec := &pacProxySpec{URL: "http://corp.example/wpad.pac"}
+	host.wrapper(spec, "apply_pac_proxy")
+
+	if got := host.state(wifi); got != "http://corp.example/wpad.pac|Yes" {
+		t.Fatalf("Wi-Fi not configured: %q", got)
+	}
+	if got := host.state("VirtualVPN"); got != "http://virtual.example/wpad.pac|No" {
+		t.Fatalf("virtual VPN service was mutated: %q", got)
+	}
+	if got := host.state("OverlayTUN"); got != "(null)|No" {
+		t.Fatalf("virtual overlay service was mutated: %q", got)
+	}
+	if strings.Contains(host.backupText(), "VirtualVPN") || strings.Contains(host.backupText(), "OverlayTUN") {
+		t.Fatalf("virtual services must never enter PAC backup:\n%s", host.backupText())
+	}
+	if strings.Contains(host.calls(), "VirtualVPN") || strings.Contains(host.calls(), "OverlayTUN") {
+		t.Fatalf("virtual services must never receive networksetup calls:\n%s", host.calls())
+	}
+}
+
+func TestPACApplyFailsClosedOnMalformedServiceOrder(t *testing.T) {
+	for name, body := range map[string]string{
+		"unpaired service": "An asterisk (*) denotes that a network service is disabled.\n(1) Wi-Fi\n",
+		"garbage line":     "An asterisk (*) denotes that a network service is disabled.\nunexpected output\n",
+		"empty":            "An asterisk (*) denotes that a network service is disabled.\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			host := newFakeProxyHost(t)
+			if err := os.WriteFile(filepath.Join(host.dir, "service-order"), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			host.wrapper(&pacProxySpec{URL: "http://corp.example/wpad.pac"}, "apply_pac_proxy")
+			if got := host.state(wifi); got != "http://wpad/wpad.dat|Yes" {
+				t.Fatalf("Wi-Fi changed despite malformed service order: %q", got)
+			}
+			if host.backupText() != "" {
+				t.Fatalf("backup written despite malformed service order: %q", host.backupText())
+			}
+		})
+	}
+}
+
+func TestPACRestoreNeverEnablesStateWhenURLRestoreFails(t *testing.T) {
+	host := newFakeProxyHost(t)
+	host.wrapper(&pacProxySpec{URL: "http://corp.example/wpad.pac"}, "apply_pac_proxy")
+	host.resetCalls()
+
+	// Replace networksetup wrapper to fail ONLY -setautoproxyurl for Wi-Fi (leaving -setautoproxystate succeeding if called).
+	failScript := `#!/bin/sh
+state="$FAKE_NETWORKSETUP_STATE"
+printf '%s\n' "$*" >> "$state/calls.log"
+if [ "$1" = "-setautoproxyurl" ] && [ "$2" = "Wi-Fi" ]; then
+  exit 1
+fi
+exec "$state/real-networksetup" "$@"
+`
+	realNS := filepath.Join(host.dir, "real-networksetup")
+	if err := os.Rename(host.networksetup, realNS); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(host.networksetup, []byte(failScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	host.wrapper(&pacProxySpec{URL: "http://corp.example/wpad.pac"}, "restore_pac_proxy")
+	if strings.Contains(host.calls(), "-setautoproxystate Wi-Fi on") {
+		t.Fatalf("restore_pac_proxy enabled Wi-Fi PAC state despite failed -setautoproxyurl:\n%s", host.calls())
+	}
+	if !strings.Contains(host.backupText(), "Wi-Fi\tYes\thttp://wpad/wpad.dat") {
+		t.Fatalf("failed Wi-Fi entry not retained in backup:\n%s", host.backupText())
+	}
+	if strings.Contains(host.backupText(), "USB 10/100/1000 LAN") {
+		t.Fatalf("already-restored USB LAN entry should have been dropped from backup:\n%s", host.backupText())
+	}
+}
+
+func TestPACRestoreNeverEnablesWhenSavedURLIsNullOrEmpty(t *testing.T) {
+	host := newFakeProxyHost(t)
+	if err := os.MkdirAll(filepath.Dir(host.backup), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(host.backup, []byte("Wi-Fi\tYes\t(null)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	host.resetCalls()
+	host.wrapper(&pacProxySpec{URL: "http://corp.example/wpad.pac"}, "restore_pac_proxy")
+	if strings.Contains(host.calls(), "-setautoproxystate Wi-Fi on") {
+		t.Fatalf("restore_pac_proxy enabled Wi-Fi PAC despite (null) saved URL:\n%s", host.calls())
+	}
+	if !strings.Contains(host.backupText(), "Wi-Fi\tYes\t(null)") {
+		t.Fatalf("unresolved Yes/(null) entry must remain in backup:\n%s", host.backupText())
 	}
 }

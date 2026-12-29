@@ -22,3 +22,22 @@ func runtimeLoggingPerformanceWarning(cfg config.ProjectConfig) string {
 		return ""
 	}
 }
+
+func proxyDNSTransportWarning(cfg config.ProjectConfig, engine string) string {
+	resolvedEngine := strings.ToLower(strings.TrimSpace(engine))
+	if resolvedEngine == "" {
+		resolvedEngine = cfg.EngineType()
+	}
+	if resolvedEngine == config.EngineAWG || resolvedEngine == config.EngineOpenConnect {
+		return ""
+	}
+	if cfg.NetworkMode() != config.RenderModeTun {
+		return ""
+	}
+	proxy := cfg.ProxyResolver()
+	proxyType := strings.ToLower(strings.TrimSpace(proxy.Type))
+	if proxyType == "" || proxyType == "tls" {
+		return fmt.Sprintf("dns.proxy_resolver uses unpooled DoT (%s:%d); concurrent DNS bursts over tunnel detours can amplify retries and stall resolution. Set dns.proxy_resolver.type=\"https\" (HTTP/2 DoH, port 443, path=\"/dns-query\") and dns.cache_capacity=4096.", proxy.Address, proxy.Port)
+	}
+	return ""
+}

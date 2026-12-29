@@ -184,11 +184,11 @@ func (d *serviceDaemon) handleProcEnsure(req ProcEnsureRequest, logFile *os.File
 	if req.Kind == "tcpdump" && logFile != nil {
 		return ProcEnsureResult{}, errors.New("tcpdump does not accept a log file descriptor")
 	}
-	oldHandle, old, exists := d.children.bySlot(req.Slot)
+	oldHandle, old, exists, reused := d.children.lookupOrReuseSlot(req.Slot, req.Kind, req.Replace)
 	if exists && old.kind != req.Kind && !req.Replace {
 		return ProcEnsureResult{}, errors.New("process slot kind mismatch")
 	}
-	if exists && !req.Replace {
+	if reused {
 		return ProcEnsureResult{PID: old.pid, Handle: oldHandle, Slot: req.Slot, Kind: old.kind, Running: true, Path: old.resultPath}, nil
 	}
 	legacy := Request{Action: "singbox.start", ConfigJSON: req.ConfigJSON, OpenConnect: req.OpenConnect, LogMaxLines: req.LogMaxLines, SetPGID: req.SetPGID, Interface: req.Interface, Filter: req.Filter, ApplePCAPNG: req.ApplePCAPNG, RunAsUser: req.RunAsUser}
@@ -274,6 +274,23 @@ func (d *serviceDaemon) handleProcEnsure(req ProcEnsureRequest, logFile *os.File
 	}
 	d.children.mu.Unlock()
 	return ProcEnsureResult{PID: pid, Handle: handle, Slot: req.Slot, Kind: req.Kind, Running: present, Path: child.resultPath}, nil
+}
+
+func (r *childRegistry) lookupOrReuseSlot(slot, kind string, replace bool) (string, childRecord, bool, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if slot != "" {
+		for handle, child := range r.children {
+			if child.slot == slot {
+				reused := child.kind == kind && !replace
+				if reused && r.onEvent != nil {
+					r.onEvent("proc_reused", child.kind, child.id, child.pid, "")
+				}
+				return handle, child, true, reused
+			}
+		}
+	}
+	return "", childRecord{}, false, false
 }
 
 func (r *childRegistry) bySlot(slot string) (string, childRecord, bool) {

@@ -130,14 +130,16 @@ type DSLTraceMatch struct {
 // Configuration carries only diagnostic policy and redacted authentication
 // metadata. Secret values must never cross this boundary.
 type Configuration struct {
-	Present        bool
-	Error          string
-	HelperRequired bool
-	Stack          []string
-	ConfigPath     string
-	Auth           []AuthHealth
-	Catalog        map[string]*dsl.Expr
-	EvalDSL        func(host string, ips []netip.Addr, activeTunnels []string) *DSLTraceMatch
+	Present          bool
+	Error            string
+	HelperRequired   bool
+	Stack            []string
+	ConfigPath       string
+	Auth             []AuthHealth
+	ProxyDNSChecked  bool
+	ProxyDNSWarnings []string
+	Catalog          map[string]*dsl.Expr
+	EvalDSL          func(host string, ips []netip.Addr, activeTunnels []string) *DSLTraceMatch
 }
 type Deps struct {
 	Now           func() time.Time
@@ -202,6 +204,11 @@ func collect(ctx context.Context, d Deps, includeCoexistence bool) (DoctorReport
 		check("config", "fail", c.Error)
 	} else {
 		check("config", "ok", "loaded")
+		if len(c.ProxyDNSWarnings) > 0 {
+			check("dns-proxy-transport", "warn", strings.Join(c.ProxyDNSWarnings, "; "))
+		} else if c.ProxyDNSChecked {
+			check("dns-proxy-transport", "ok", "multiplexed or non-DoT proxy DNS configured")
+		}
 	}
 	if d.VPNCore != nil {
 		r.VPNCore = d.VPNCore(ctx)

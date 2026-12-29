@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -137,10 +138,17 @@ func TestLaunchdLookupErrorPropagatesThroughWaits(t *testing.T) {
 func withSidecarSeams(t *testing.T, identity func(int) (string, time.Time, error)) *[]syscall.Signal {
 	t.Helper()
 	previousAlive, previousSignal, previousIdentity := sidecarProcessAliveSession, sidecarSignalGroupSession, processIdentitySession
-	sidecarProcessAliveSession = func(int) (bool, error) { return true, nil }
+	alive := true
+	sidecarProcessAliveSession = func(int) (bool, error) { return alive, nil }
 	processIdentitySession = identity
 	var signals []syscall.Signal
-	sidecarSignalGroupSession = func(_ int, signal syscall.Signal) error { signals = append(signals, signal); return nil }
+	sidecarSignalGroupSession = func(_ int, signal syscall.Signal) error {
+		signals = append(signals, signal)
+		if signal == syscall.SIGKILL {
+			alive = false
+		}
+		return nil
+	}
 	t.Cleanup(func() {
 		sidecarProcessAliveSession, sidecarSignalGroupSession, processIdentitySession = previousAlive, previousSignal, previousIdentity
 	})
@@ -513,4 +521,162 @@ func TestSidecarRecordedIdentityIgnoresWrapperCommand(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestStopSidecarFailsWhenChildSurvivesSIGKILL(t *testing.T) {
+	started := time.Now().Add(-time.Hour)
+	prevAlive, prevSig, prevIdent := sidecarProcessAliveSession, sidecarSignalGroupSession, processIdentitySession
+	t.Cleanup(func() {
+		sidecarProcessAliveSession, sidecarSignalGroupSession, processIdentitySession = prevAlive, prevSig, prevIdent
+	})
+	sidecarProcessAliveSession = func(int) (bool, error) { return true, nil }
+	processIdentitySession = func(int) (string, time.Time, error) { return "xray", started, nil }
+	var signals []syscall.Signal
+	sidecarSignalGroupSession = func(_ int, sig syscall.Signal) error {
+		signals = append(signals, sig)
+		return nil
+	}
+	err := stopSidecar(SidecarSession{Name: "xray", PID: 1234, ProcessComm: "xray", ProcessStart: started}, true, 20*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "did not exit after SIGKILL") {
+		t.Fatalf("err = %v, want surviving SIGKILL error", err)
+	}
+	if len(signals) != 2 || signals[0] != syscall.SIGTERM || signals[1] != syscall.SIGKILL {
+		t.Fatalf("signals = %v, want [SIGTERM SIGKILL]", signals)
+	}
+}
+
+func TestStopResolvedPreflightsSidecarAndRestoresDNSBeforeStop(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS-specific DNS handoff")
+	}
+	started := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	t.Run("uncertain sidecar identity blocks DNS mutation", func(t *testing.T) {
+		prevAlive, prevSideAlive, prevIdent, prevSetDNS := processAliveSession, sidecarProcessAliveSession, processIdentitySession, setDNSServersPrivilegedSession
+		t.Cleanup(func() {
+			processAliveSession, sidecarProcessAliveSession, processIdentitySession, setDNSServersPrivilegedSession = prevAlive, prevSideAlive, prevIdent, prevSetDNS
+		})
+		processAliveSession = func(int) (bool, error) { return true, nil }
+		sidecarProcessAliveSession = func(int) (bool, error) { return true, nil }
+		processIdentitySession = func(pid int) (string, time.Time, error) {
+			if pid == 1001 {
+				return "sing-box", started, nil
+			}
+			return "", time.Time{}, errors.New("sidecar identity unreadable")
+		}
+		dnsCalls := 0
+		setDNSServersPrivilegedSession = func(string, string, int, string, []string) error {
+			dnsCalls++
+			return nil
+		}
+		cache := t.TempDir()
+		cur := CurrentSession{
+			ID: "s1", PID: 1001, LaunchMode: config.LaunchModeHelper, Handle: strings.Repeat("a", 48),
+			ProcessComm: "sing-box", ProcessStart: started,
+			DNSHandoffMode: dnsHandoffModeFallback, DNSHandoffService: "Wi-Fi", DNSHandoffServers: []string{"1.1.1.1"},
+			Sidecars: []SidecarSession{{Name: "xray", PID: 1002, ProcessComm: "xray", ProcessStart: started}},
+		}
+		if err := SaveCurrent(cache, cur); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Stop(cache, config.PrivilegedLaunchConfig{Mode: config.LaunchModeHelper}, true, 50*time.Millisecond); err == nil {
+			t.Fatal("expected error on uncertain sidecar identity")
+		}
+		if dnsCalls != 0 {
+			t.Fatalf("DNS must NOT be mutated when sidecar identity is uncertain (calls=%d)", dnsCalls)
+		}
+	})
+
+	t.Run("helper stop restores DNS before signaling sing-box and retains record on DNS failure", func(t *testing.T) {
+		prevAlive, prevIdent, prevSig, prevSetDNS := processAliveSession, processIdentitySession, vpnCoreSignalSession, setDNSServersPrivilegedSession
+		t.Cleanup(func() {
+			processAliveSession, processIdentitySession, vpnCoreSignalSession, setDNSServersPrivilegedSession = prevAlive, prevIdent, prevSig, prevSetDNS
+		})
+		var events []string
+		mainAlive := true
+		processAliveSession = func(int) (bool, error) { return mainAlive, nil }
+		processIdentitySession = func(int) (string, time.Time, error) { return "sing-box", started, nil }
+		vpnCoreSignalSession = func(handle, sig string) error {
+			events = append(events, "helper:"+sig)
+			mainAlive = false
+			return nil
+		}
+		dnsErr := error(nil)
+		setDNSServersPrivilegedSession = func(string, string, int, string, []string) error {
+			events = append(events, "dns_restore")
+			return dnsErr
+		}
+		cache := t.TempDir()
+		cur := CurrentSession{
+			ID: "s2", PID: 2001, LaunchMode: config.LaunchModeHelper, Handle: strings.Repeat("b", 48),
+			ProcessComm: "sing-box", ProcessStart: started,
+			DNSHandoffMode: dnsHandoffModeFallback, DNSHandoffService: "Wi-Fi", DNSHandoffServers: []string{"1.1.1.1"},
+		}
+		if err := SaveCurrent(cache, cur); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Stop(cache, config.PrivilegedLaunchConfig{Mode: config.LaunchModeHelper}, true, 100*time.Millisecond); err != nil {
+			t.Fatalf("Stop() = %v", err)
+		}
+		if len(events) < 2 || events[0] != "dns_restore" || events[1] != "helper:-TERM" {
+			t.Fatalf("expected DNS restore BEFORE helper signal, got %v", events)
+		}
+
+		// When DNS restore fails, tunnel MUST still stop AND session record MUST stay on disk.
+		events = nil
+		mainAlive = true
+		dnsErr = errors.New("dns restore failed")
+		if err := SaveCurrent(cache, cur); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Stop(cache, config.PrivilegedLaunchConfig{Mode: config.LaunchModeHelper}, true, 100*time.Millisecond); !errors.Is(err, dnsErr) {
+			t.Fatalf("Stop() err = %v, want %v", err, dnsErr)
+		}
+		if mainAlive {
+			t.Fatal("expected sing-box to still be stopped even when DNS restore failed")
+		}
+		if _, err := LoadCurrent(cache); err != nil {
+			t.Fatalf("session record must be retained when DNS restore fails: %v", err)
+		}
+	})
+
+	t.Run("process stop rechecks SessionAlive before SIGTERM to prevent PID reuse", func(t *testing.T) {
+		prevAlive, prevIdent, prevSig, prevSetDNS := processAliveSession, processIdentitySession, signalProcessGroupSession, setDNSServersPrivilegedSession
+		t.Cleanup(func() {
+			processAliveSession, processIdentitySession, signalProcessGroupSession, setDNSServersPrivilegedSession = prevAlive, prevIdent, prevSig, prevSetDNS
+		})
+		reused := false
+		processAliveSession = func(int) (bool, error) { return true, nil }
+		processIdentitySession = func(int) (string, time.Time, error) {
+			if reused {
+				return "unrelated", started.Add(time.Hour), nil
+			}
+			return "sing-box", started, nil
+		}
+		setDNSServersPrivilegedSession = func(string, string, int, string, []string) error {
+			// PID reused while DNS restoration was in flight!
+			reused = true
+			return nil
+		}
+		signaled := 0
+		signalProcessGroupSession = func(int, syscall.Signal) error {
+			signaled++
+			return nil
+		}
+		cache := t.TempDir()
+		cur := CurrentSession{
+			ID: "s3", PID: 3001, LaunchMode: config.LaunchModeDirect,
+			ProcessComm: "sing-box", ProcessStart: started,
+			DNSHandoffMode: dnsHandoffModeFallback, DNSHandoffService: "Wi-Fi", DNSHandoffServers: []string{"1.1.1.1"},
+		}
+		if err := SaveCurrent(cache, cur); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Stop(cache, config.PrivilegedLaunchConfig{Mode: config.LaunchModeDirect}, true, 100*time.Millisecond); err != nil {
+			t.Fatalf("Stop() = %v", err)
+		}
+		if signaled != 0 {
+			t.Fatalf("must NOT signal reused PID after DNS restore, got %d signals", signaled)
+		}
+	})
 }

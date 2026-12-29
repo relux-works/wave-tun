@@ -50,7 +50,7 @@ var (
 	cleanupOrphanedResolverStateDeadlineOpenConnect = cleanupOrphanedResolverStateWithDeadline
 	orphanedPACBackupPresentOpenConnect             = orphanedPACBackupPresent
 	orphanCleanupNetworksetupOpenConnect            = defaultNetworksetup
-	resolverDirOpenConnect                          = "/etc/resolver"
+	resolverDirOpenConnect                          = "/private/etc/resolver"
 	detectStateOpenConnect                          = DetectState
 	waitForSessionCleanupOpenConnect                = waitForSessionCleanup
 	terminateSessionHelpersOpenConnect              = terminateSessionHelpers
@@ -637,6 +637,8 @@ func readConnectConvergenceState(logPath string) (connectConvergenceState, error
 			state.RouteOverrideSeen = true
 		case strings.HasPrefix(line, "vpnc_wrapper_dns_shim: apply"):
 			state.DNSShimSeen = true
+		case strings.HasPrefix(line, "vpnc_wrapper_dns_shim_conflict:"):
+			state.DNSShimSeen = false
 		case strings.HasPrefix(line, "vpnc_wrapper_probe_route_sync_begin: apply "):
 			state.ProbeSyncSeen = true
 			state.PendingProbeSync++
@@ -682,7 +684,7 @@ func loadOpenConnectStopSession(cacheDir string) (CurrentSession, error) {
 }
 
 func Stop(cacheDir string, timeout time.Duration) (CurrentSession, string, error) {
-	current, status, err := stopOpenConnect(cacheDir, timeout)
+	current, status, err := stopOpenConnect(cacheDir, nil, timeout)
 	if err == nil {
 		_ = reconcileWaveTunOpenConnect(context.Background(), "openconnect-stop")
 	}
@@ -692,10 +694,21 @@ func Stop(cacheDir string, timeout time.Duration) (CurrentSession, string, error
 // StopWithoutReconcile leaves the unified coordinator responsible for the
 // surviving personal tunnel's routes and DNS.
 func StopWithoutReconcile(cacheDir string, timeout time.Duration) (CurrentSession, string, error) {
-	return stopOpenConnect(cacheDir, timeout)
+	return stopOpenConnect(cacheDir, nil, timeout)
 }
 
-func stopOpenConnect(cacheDir string, timeout time.Duration) (CurrentSession, string, error) {
+func sameOpenConnectSession(a, b CurrentSession) bool {
+	return a.ID == b.ID && a.PID == b.PID && a.Handle == b.Handle && a.ProcessStart.Equal(b.ProcessStart)
+}
+
+// StopIfCurrent stops the current OpenConnect session only while its record
+// still matches expected (ID, PID, handle, process start). Any concurrently
+// started replacement session is left untouched and reported.
+func StopIfCurrent(cacheDir string, expected CurrentSession, timeout time.Duration) (CurrentSession, string, error) {
+	return stopOpenConnect(cacheDir, &expected, timeout)
+}
+
+func stopOpenConnect(cacheDir string, expected *CurrentSession, timeout time.Duration) (CurrentSession, string, error) {
 	totalBudget := timeout
 	if totalBudget <= 0 {
 		totalBudget = openConnectStopTotalMax
@@ -707,6 +720,9 @@ func stopOpenConnect(cacheDir string, timeout time.Duration) (CurrentSession, st
 	current, err := loadOpenConnectStopSession(cacheDir)
 	if err != nil {
 		return CurrentSession{}, "", err
+	}
+	if expected != nil && !sameOpenConnectSession(current, *expected) {
+		return CurrentSession{}, "", fmt.Errorf("the current openconnect record is session %s (pid %d), not %s (pid %d); left alone", current.ID, current.PID, expected.ID, expected.PID)
 	}
 
 	alive, _, err := SessionAlive(current)
@@ -723,6 +739,9 @@ func stopOpenConnect(cacheDir string, timeout time.Duration) (CurrentSession, st
 		current, err = loadOpenConnectStopSession(cacheDir)
 		if err != nil {
 			return CurrentSession{}, "", err
+		}
+		if expected != nil && !sameOpenConnectSession(current, *expected) {
+			return CurrentSession{}, "", fmt.Errorf("the current openconnect record is session %s (pid %d), not %s (pid %d); left alone", current.ID, current.PID, expected.ID, expected.PID)
 		}
 		alive, _, err = SessionAlive(current)
 		if err != nil {
@@ -1492,7 +1511,17 @@ func terminateSessionHelpers(cacheDir string, current CurrentSession, timeout ti
 		return nil
 	}
 	deadline := time.Now().Add(timeout)
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	// Reserve post-SIGKILL exit-confirmation headroom strictly within timeout
+	// so discovery never starves escalation or extends past the caller's budget.
+	minKillConfirm := 150 * time.Millisecond
+	if thirdBudget := timeout / 3; thirdBudget < minKillConfirm {
+		minKillConfirm = thirdBudget
+	}
+	discoveryDeadline := deadline.Add(-minKillConfirm)
+	if !discoveryDeadline.After(time.Now()) {
+		discoveryDeadline = deadline
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), discoveryDeadline)
 	defer cancel()
 
 	// Capture verified target identities once; never escalate SIGKILL onto a
@@ -1587,9 +1616,14 @@ func terminateSessionHelpers(cacheDir string, current CurrentSession, timeout ti
 		return nil
 	}
 
-	half := timeout / 2
-	if half <= 0 {
-		half = 100 * time.Millisecond
+	// Split the REMAINING post-discovery budget within the original deadline so
+	// SIGTERM sleeping never starves post-SIGKILL exit confirmation.
+	remAfterDiscovery := time.Until(deadline)
+	half := remAfterDiscovery / 2
+	if remAfterDiscovery <= minKillConfirm {
+		half = 0
+	} else if remAfterDiscovery-half < minKillConfirm {
+		half = remAfterDiscovery - minKillConfirm
 	}
 	termDeadline := time.Now().Add(half)
 	if termDeadline.After(deadline) {
@@ -1600,7 +1634,13 @@ func terminateSessionHelpers(cacheDir string, current CurrentSession, timeout ti
 		if err != nil || !alive {
 			return err
 		}
-		time.Sleep(50 * time.Millisecond)
+		sleep := 25 * time.Millisecond
+		if rem := time.Until(termDeadline); rem < sleep {
+			sleep = rem
+		}
+		if sleep > 0 {
+			time.Sleep(sleep)
+		}
 	}
 
 	alive, err := anyAlive(initialProcs)
@@ -1626,7 +1666,13 @@ func terminateSessionHelpers(cacheDir string, current CurrentSession, timeout ti
 		if err != nil || !alive {
 			return err
 		}
-		time.Sleep(50 * time.Millisecond)
+		sleep := 25 * time.Millisecond
+		if rem := time.Until(deadline); rem < sleep {
+			sleep = rem
+		}
+		if sleep > 0 {
+			time.Sleep(sleep)
+		}
 	}
 
 	alive, err = anyAlive(initialProcs)
@@ -1999,16 +2045,14 @@ func orphanedResolverCleanupScript() string {
 	return `set -eu
 
 resolver_dir=` + shellQuote(resolverDirOpenConnect) + `
-if [ -d "$resolver_dir" ]; then
+if [ ! -L "$resolver_dir" ] && [ -d "$resolver_dir" ]; then
   for f in "$resolver_dir"/*; do
     [ -L "$f" ] && continue
     [ -f "$f" ] || continue
     first_line=$(head -n 1 "$f" 2>/dev/null || true)
-    case "$first_line" in
-      '# Added by openconnect-tun DNS shim'*|'# Added by openconnect-tun public bypass'*)
-        rm -f "$f"
-        ;;
-    esac
+    if printf '%s\n' "$first_line" | grep -Eq '^# Added by openconnect-tun (DNS shim($| \([[:print:]]+\)$)|public bypass$)'; then
+      rm -f "$f"
+    fi
   done
 fi
 ` + orphanedPACCleanupScript()

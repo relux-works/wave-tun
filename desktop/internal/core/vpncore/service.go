@@ -334,6 +334,8 @@ type serviceDaemon struct {
 	drainUntil   time.Time // Writes require mutation and drainStateMu; ping reads with drainStateMu.
 	drainStateMu sync.RWMutex
 	leaseFiles   maintenanceLeaseFiles
+	auditMu      sync.RWMutex
+	audit        *daemonAuditLogger
 }
 
 func newServiceDaemon(cfg ServiceConfig, clientUID, clientGID int) *serviceDaemon {
@@ -351,8 +353,59 @@ func newServiceDaemon(cfg ServiceConfig, clientUID, clientGID int) *serviceDaemo
 		effectiveUID:       os.Geteuid,
 		chownSocket:        os.Chown,
 	}
+	d.children.onEvent = func(event, kind string, childID uint64, pid int, errCode string) {
+		ok := errCode == ""
+		d.emitAudit(daemonAuditRecord{
+			Event:   event,
+			Kind:    kind,
+			ChildID: childID,
+			PID:     pid,
+			OK:      boolPtr(ok),
+			ErrCode: errCode,
+		})
+	}
 	d.startSingBox = d.handleSingBoxStart
 	return d
+}
+
+func (d *serviceDaemon) setAuditOutput(out io.Writer, now func() time.Time) {
+	d.auditMu.Lock()
+	prev := d.audit
+	d.audit = newDaemonAuditLogger(out, now)
+	d.auditMu.Unlock()
+	if prev != nil {
+		prev.close(daemonAuditDrainTimeout)
+	}
+}
+
+func (d *serviceDaemon) ensureAuditStarted(defaultOut io.Writer) {
+	d.auditMu.Lock()
+	if d.audit == nil {
+		d.audit = newDaemonAuditLogger(defaultOut, nil)
+	}
+	d.auditMu.Unlock()
+}
+
+func (d *serviceDaemon) emitAudit(rec daemonAuditRecord) {
+	d.auditMu.RLock()
+	logger := d.audit
+	d.auditMu.RUnlock()
+	logger.emit(rec)
+}
+
+func (d *serviceDaemon) flushLogs() {
+	d.auditMu.RLock()
+	logger := d.audit
+	d.auditMu.RUnlock()
+	logger.flush(daemonAuditDrainTimeout)
+}
+
+func (d *serviceDaemon) closeAudit(timeout time.Duration) {
+	d.auditMu.Lock()
+	logger := d.audit
+	d.audit = nil
+	d.auditMu.Unlock()
+	logger.close(timeout)
 }
 
 type socketIdentity struct {
@@ -492,7 +545,17 @@ func (d *serviceDaemon) preparePublishedSocket() (_ *publishedUnixSocket, return
 	}, nil
 }
 
-func (d *serviceDaemon) serve() error {
+func (d *serviceDaemon) serve() (serveErr error) {
+	d.ensureAuditStarted(defaultAuditOutputVPNCore)
+	defer func() {
+		d.emitAudit(daemonAuditRecord{
+			Event:   "daemon_stop",
+			PID:     os.Getpid(),
+			OK:      boolPtr(serveErr == nil),
+			ErrCode: classifyAuditErrCode(serveErr),
+		})
+		d.closeAudit(daemonAuditDrainTimeout)
+	}()
 	if d.verify == nil {
 		return errors.New("daemon verification is not configured")
 	}
@@ -512,6 +575,7 @@ func (d *serviceDaemon) serve() error {
 	defer func() {
 		_ = publishedSocket.close()
 	}()
+	d.emitAudit(daemonAuditRecord{Event: "daemon_start", PID: os.Getpid(), OK: boolPtr(true)})
 	listener := publishedSocket.listener
 
 	sigCh := make(chan os.Signal, 1)
@@ -543,11 +607,13 @@ func (d *serviceDaemon) serve() error {
 func (d *serviceDaemon) acceptConnection(conn *net.UnixConn) {
 	uid, err := d.peerUID(conn)
 	if err != nil {
+		d.emitAudit(daemonAuditRecord{Event: "peer_rejected", OK: boolPtr(false), ErrCode: "peer_cred_failed"})
 		_ = writeResponse(conn, Response{Error: fmt.Sprintf("read peer credentials: %v", err)})
 		_ = conn.Close()
 		return
 	}
 	if uid != 0 && uid != uint32(d.clientUID) {
+		d.emitAudit(daemonAuditRecord{Event: "peer_rejected", OK: boolPtr(false), ErrCode: "peer_unauthorized"})
 		_ = writeResponse(conn, Response{Error: fmt.Sprintf("peer uid %d is not authorized", uid)})
 		_ = conn.Close()
 		return
@@ -560,6 +626,7 @@ func (d *serviceDaemon) acceptConnection(conn *net.UnixConn) {
 			d.handleConn(conn, requestID)
 		}()
 	default:
+		d.emitAudit(daemonAuditRecord{Event: "conn_limit", OK: boolPtr(false), ErrCode: "conn_limit"})
 		_ = writeResponse(conn, Response{Error: "vpn core connection limit reached"})
 		_ = conn.Close()
 	}
@@ -574,6 +641,7 @@ func (d *serviceDaemon) handleConn(conn *net.UnixConn, requestID uint64) {
 	request, logFile, err := readRequest(conn)
 	if err != nil {
 		d.requests.abandon(requestID)
+		d.emitAudit(daemonAuditRecord{Event: "req_invalid", ReqID: requestID, OK: boolPtr(false), ErrCode: "read_failed"})
 		_ = writeResponse(conn, Response{Error: err.Error()})
 		return
 	}
@@ -586,18 +654,29 @@ func (d *serviceDaemon) handleConn(conn *net.UnixConn, requestID uint64) {
 		d.mutation.Lock()
 		defer d.mutation.Unlock()
 	}
+	startedAt := time.Now()
 	d.requests.begin(requestID, request.Action)
 	response := Response{OK: true, DaemonPID: os.Getpid()}
 	if mutating && request.Action != "maintenance.undrain" && request.Action != "maintenance.renew" && d.drainActive() {
 		if logFile != nil {
 			_ = logFile.Close()
 		}
-		responseError(&response, errors.New("vpn core is draining for maintenance"))
+		drainErr := errors.New("vpn core is draining for maintenance")
+		responseError(&response, drainErr)
 		d.requests.complete(requestID, false)
+		d.emitAudit(daemonAuditRecord{
+			Event:   "rpc",
+			ReqID:   requestID,
+			Action:  request.Action,
+			OK:      boolPtr(false),
+			DurMS:   time.Since(startedAt).Milliseconds(),
+			ErrCode: "draining",
+		})
 		_ = writeResponse(conn, response)
 		return
 	}
 	dispatch := primitiveRequest(request)
+	var rpcErr error
 	switch dispatch.Action {
 	case "ping":
 		response.ProtocolVersion = 2
@@ -606,21 +685,26 @@ func (d *serviceDaemon) handleConn(conn *net.UnixConn, requestID uint64) {
 		response.MaintenanceDrain = d.maintenanceDrainState()
 	case "maintenance.drain":
 		token, err := d.drain(requestID)
+		rpcErr = err
 		responseError(&response, err)
 		response.Token = token
 	case "maintenance.undrain":
-		responseError(&response, d.undrain(request.Token))
+		rpcErr = d.undrain(request.Token)
+		responseError(&response, rpcErr)
 	case "maintenance.renew":
-		responseError(&response, d.renew(request.Token, requestID))
+		rpcErr = d.renew(request.Token, requestID)
+		responseError(&response, rpcErr)
 		if response.OK {
 			response.Token = request.Token
 		}
 	case "proc.ensure":
 		result, err := d.handleProcEnsure(*dispatch.ProcEnsure, logFile)
+		rpcErr = err
 		responseError(&response, err)
 		response.PID, response.Handle, response.Slot, response.Kind, response.Running, response.Path = result.PID, result.Handle, result.Slot, result.Kind, result.Running, result.Path
 	case "proc.stop":
 		result, err := d.handleProcStop(*dispatch.ProcStop)
+		rpcErr = err
 		responseError(&response, err)
 		response.Path, response.Stopped = result.Path, result.Stopped
 	case "proc.status":
@@ -630,18 +714,21 @@ func (d *serviceDaemon) handleConn(conn *net.UnixConn, requestID uint64) {
 		}
 		response.Processes = d.children.status(filter)
 	case "net.dns":
-		err := d.handleNetDNS(*dispatch.NetDNS)
-		responseError(&response, err)
+		rpcErr = d.handleNetDNS(*dispatch.NetDNS)
+		responseError(&response, rpcErr)
 	case "net.route":
-		responseError(&response, d.handleNetRoute(*dispatch.NetRoute))
+		rpcErr = d.handleNetRoute(*dispatch.NetRoute)
+		responseError(&response, rpcErr)
 	case "pf.anchor":
 		switch dispatch.PFAnchor.Op {
 		case "apply":
 			st, err := d.applyFailClosed(dispatch.PFAnchor.Interfaces, dispatch.PFAnchor.Entries)
+			rpcErr = err
 			responseError(&response, err)
 			response.FailClosed = &st
 		case "clear":
-			responseError(&response, d.clearFailClosed())
+			rpcErr = d.clearFailClosed()
+			responseError(&response, rpcErr)
 		case "status":
 			st := d.failClosedStatus()
 			response.FailClosed = &st
@@ -652,13 +739,32 @@ func (d *serviceDaemon) handleConn(conn *net.UnixConn, requestID uint64) {
 			req = *dispatch.BinPin
 		}
 		pins, err := d.handleBinPin(req)
+		rpcErr = err
 		responseError(&response, err)
 		response.PinnedBins = pins
 	default:
+		rpcErr = errors.New("unsupported vpn core action")
 		response.OK = false
 		response.Error = fmt.Sprintf("unsupported vpn core action %q", request.Action)
 	}
 	d.requests.complete(requestID, response.OK)
+	if !response.OK || !shouldSkipSuccessRPCAudit(dispatch) {
+		errCode := ""
+		if !response.OK {
+			errCode = classifyAuditErrCode(rpcErr)
+		}
+		d.emitAudit(daemonAuditRecord{
+			Event:   "rpc",
+			ReqID:   requestID,
+			Action:  dispatch.Action,
+			Op:      auditOpForDispatch(dispatch),
+			Kind:    auditKindForDispatch(dispatch, response),
+			PID:     response.PID,
+			OK:      boolPtr(response.OK),
+			DurMS:   time.Since(startedAt).Milliseconds(),
+			ErrCode: errCode,
+		})
+	}
 	_ = writeResponse(conn, response)
 }
 
@@ -927,6 +1033,7 @@ func (d *serviceDaemon) handleSignal(request Request) (string, error) {
 }
 
 type childRecord struct {
+	id         uint64
 	slot       string
 	startedAt  time.Time
 	kind       string
@@ -941,7 +1048,9 @@ type childRecord struct {
 
 type childRegistry struct {
 	mu       sync.Mutex
+	nextID   uint64
 	children map[string]childRecord
+	onEvent  func(event, kind string, childID uint64, pid int, errCode string)
 }
 
 func newChildRegistry() *childRegistry { return &childRegistry{children: make(map[string]childRecord)} }
@@ -964,21 +1073,41 @@ func (r *childRegistry) addWithSlot(pid int, setPGID bool, resultPath, slot stri
 		pgid = pid
 	}
 	r.mu.Lock()
-	r.children[handle] = childRecord{pid: pid, pgid: pgid, setPGID: setPGID, comm: comm, startTime: startTime, resultPath: resultPath, slot: slot, kind: childKind, startedAt: time.Now()}
+	r.nextID++
+	id := r.nextID
+	r.children[handle] = childRecord{id: id, pid: pid, pgid: pgid, setPGID: setPGID, comm: comm, startTime: startTime, resultPath: resultPath, slot: slot, kind: childKind, startedAt: time.Now()}
 	r.persistLocked()
+	if r.onEvent != nil {
+		r.onEvent("proc_started", childKind, id, pid, "")
+	}
 	r.mu.Unlock()
 	return handle, nil
 }
 func (r *childRegistry) remove(handle string) {
+	r.removeWithEvent(handle, "proc_exited", "")
+}
+func (r *childRegistry) removeWithEvent(handle, event, errCode string) {
 	r.mu.Lock()
-	delete(r.children, handle)
-	r.persistLocked()
+	child, existed := r.children[handle]
+	if existed {
+		delete(r.children, handle)
+		r.persistLocked()
+		if r.onEvent != nil {
+			r.onEvent(event, child.kind, child.id, child.pid, errCode)
+		}
+	}
 	r.mu.Unlock()
 }
 func (r *childRegistry) removeBeforeReap(handle string, reap func()) {
 	r.mu.Lock()
-	delete(r.children, handle)
-	r.persistLocked()
+	child, existed := r.children[handle]
+	if existed {
+		delete(r.children, handle)
+		r.persistLocked()
+		if r.onEvent != nil {
+			r.onEvent("proc_exited", child.kind, child.id, child.pid, "")
+		}
+	}
 	r.mu.Unlock()
 	reap()
 }

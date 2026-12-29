@@ -2,12 +2,16 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -150,6 +154,9 @@ func TestSaveCurrentIfAbsentNeverOverwrites(t *testing.T) {
 	fresh := t.TempDir()
 	if err := SaveCurrentIfAbsent(fresh, CurrentSession{ID: "replacement", PID: 9999}); err != nil {
 		t.Fatal(err)
+	}
+	if info, err := os.Stat(CurrentPath(fresh)); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("SaveCurrentIfAbsent mode = %o (err=%v), want 0600 per SPEC-002", info.Mode().Perm(), err)
 	}
 	if got, err := LoadCurrent(fresh); err != nil || got.ID != "replacement" {
 		t.Fatalf("written record %+v err %v", got, err)
@@ -367,6 +374,247 @@ func TestSameSessionRequiresCompleteIdentity(t *testing.T) {
 		other.ProcessComm = "xray"
 		if SameSession(direct, other) {
 			t.Fatal("identities that differ only in process name match")
+		}
+	})
+}
+
+func TestStartPreIdentityFailureKillsAndReapsOwnedChild(t *testing.T) {
+	prevLook, prevExec, prevIdent, prevRetry, prevSig := execLookPath, execCommand, processIdentitySession, identityRetryDelay, signalProcessGroupSession
+	t.Cleanup(func() {
+		execLookPath, execCommand, processIdentitySession, identityRetryDelay, signalProcessGroupSession = prevLook, prevExec, prevIdent, prevRetry, prevSig
+	})
+	identityRetryDelay = 10 * time.Millisecond
+	execLookPath = func(string) (string, error) { return "/bin/sleep", nil }
+	execCommand = func(_ string, _ ...string) *exec.Cmd {
+		return exec.Command("/bin/sleep", "60")
+	}
+	processIdentitySession = func(int) (string, time.Time, error) {
+		return "", time.Time{}, errors.New("identity read failed")
+	}
+	signalProcessGroupSession = signalGroup
+
+	cache, cfgPath := writeStartConfig(t)
+	started, err := Start(cache, cfgPath, model.Profile{}, StartOptions{
+		Mode:             config.RenderModeTun,
+		PrivilegedLaunch: config.PrivilegedLaunchConfig{Mode: config.LaunchModeDirect},
+	})
+	if err == nil || started.PID <= 0 {
+		t.Fatalf("expected failed start with spawned PID, got session=%+v err=%v", started, err)
+	}
+	if strings.Contains(err.Error(), "stopping the failed start also failed") {
+		t.Fatalf("owned child pre-identity termination should succeed without SessionAlive error: %v", err)
+	}
+	// Process must be dead AND reaped (kill -0 returns ESRCH).
+	if kerr := syscall.Kill(started.PID, 0); !errors.Is(kerr, syscall.ESRCH) {
+		t.Fatalf("spawned child pid %d survived pre-identity cleanup: kill(0)=%v", started.PID, kerr)
+	}
+}
+
+func TestStopOwnedStartedSessionClearsRestoredHandoffAndStopReturnedSkipsDeadHelper(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS-specific DNS handoff")
+	}
+	started := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	t.Run("successful DNS rollback clears returned DNSHandoff fields", func(t *testing.T) {
+		prevAlive, prevIdent, prevSig, prevSetDNS := processAliveSession, processIdentitySession, vpnCoreSignalSession, setDNSServersPrivilegedSession
+		t.Cleanup(func() {
+			processAliveSession, processIdentitySession, vpnCoreSignalSession, setDNSServersPrivilegedSession = prevAlive, prevIdent, prevSig, prevSetDNS
+		})
+		alive := true
+		processAliveSession = func(int) (bool, error) { return alive, nil }
+		processIdentitySession = func(int) (string, time.Time, error) { return "sing-box", started, nil }
+		vpnCoreSignalSession = func(string, string) error { alive = false; return nil }
+		setDNSServersPrivilegedSession = func(string, string, int, string, []string) error { return nil }
+
+		s := CurrentSession{
+			ID: "r1", PID: 4001, LaunchMode: config.LaunchModeHelper, Handle: strings.Repeat("c", 48),
+			ProcessComm: "sing-box", ProcessStart: started,
+			DNSHandoffMode: dnsHandoffModeFallback, DNSHandoffService: "Wi-Fi", DNSHandoffServers: []string{"1.1.1.1"},
+		}
+		if err := stopOwnedStartedSession(nil, &s); err != nil {
+			t.Fatalf("stopOwnedStartedSession() = %v", err)
+		}
+		if len(s.DNSHandoffServers) != 0 || s.DNSHandoffService != "" {
+			t.Fatalf("expected DNSHandoff fields cleared after confirmed rollback, got %+v", s)
+		}
+	})
+
+	t.Run("StopReturned on confirmed-dead helper child restores DNS without re-signaling consumed handle", func(t *testing.T) {
+		prevAlive, prevIdent, prevSig, prevSetDNS := processAliveSession, processIdentitySession, vpnCoreSignalSession, setDNSServersPrivilegedSession
+		t.Cleanup(func() {
+			processAliveSession, processIdentitySession, vpnCoreSignalSession, setDNSServersPrivilegedSession = prevAlive, prevIdent, prevSig, prevSetDNS
+		})
+		processAliveSession = func(int) (bool, error) { return false, nil }
+		processIdentitySession = func(int) (string, time.Time, error) { return "sing-box", started, nil }
+		signalCalls := 0
+		vpnCoreSignalSession = func(string, string) error {
+			signalCalls++
+			return errors.New("handle was already consumed")
+		}
+		dnsErr := errors.New("dns restore still failing")
+		dnsCalls := 0
+		setDNSServersPrivilegedSession = func(string, string, int, string, []string) error {
+			dnsCalls++
+			return dnsErr
+		}
+
+		s := CurrentSession{
+			ID: "r2", PID: 4002, LaunchMode: config.LaunchModeHelper, Handle: strings.Repeat("d", 48),
+			ProcessComm: "sing-box", ProcessStart: started,
+			DNSHandoffMode: dnsHandoffModeFallback, DNSHandoffService: "Wi-Fi", DNSHandoffServers: []string{"1.1.1.1"},
+		}
+		err := StopReturned(s)
+		if !errors.Is(err, dnsErr) {
+			t.Fatalf("StopReturned() err = %v, want %v", err, dnsErr)
+		}
+		if signalCalls != 0 {
+			t.Fatalf("must NOT re-signal already-dead helper handle, got %d signal calls", signalCalls)
+		}
+		if dnsCalls != 1 {
+			t.Fatalf("expected 1 DNS restore attempt, got %d", dnsCalls)
+		}
+	})
+
+	t.Run("StopReturned preflights uncertain sidecar identity before mutating DNS", func(t *testing.T) {
+		prevAlive, prevSideAlive, prevIdent, prevSetDNS := processAliveSession, sidecarProcessAliveSession, processIdentitySession, setDNSServersPrivilegedSession
+		t.Cleanup(func() {
+			processAliveSession, sidecarProcessAliveSession, processIdentitySession, setDNSServersPrivilegedSession = prevAlive, prevSideAlive, prevIdent, prevSetDNS
+		})
+		processAliveSession = func(int) (bool, error) { return false, nil }
+		sidecarProcessAliveSession = func(int) (bool, error) { return true, nil }
+		processIdentitySession = func(int) (string, time.Time, error) { return "", time.Time{}, errors.New("sidecar identity unknown") }
+		dnsCalls := 0
+		setDNSServersPrivilegedSession = func(string, string, int, string, []string) error {
+			dnsCalls++
+			return nil
+		}
+		s := CurrentSession{
+			ID: "r3", PID: 4003, LaunchMode: config.LaunchModeHelper, Handle: strings.Repeat("f", 48),
+			ProcessComm: "sing-box", ProcessStart: started,
+			DNSHandoffMode: dnsHandoffModeFallback, DNSHandoffService: "Wi-Fi", DNSHandoffServers: []string{"1.1.1.1"},
+			Sidecars: []SidecarSession{{Name: "xray", PID: 4004, ProcessComm: "xray", ProcessStart: started}},
+		}
+		if err := StopReturned(s); err == nil {
+			t.Fatal("expected StopReturned to fail on uncertain sidecar identity")
+		}
+		if dnsCalls != 0 {
+			t.Fatalf("StopReturned mutated DNS despite uncertain sidecar identity (calls=%d)", dnsCalls)
+		}
+	})
+
+	t.Run("failed child termination after successful DNS rollback still persists recovery record", func(t *testing.T) {
+		prevStart, prevSig, prevAlive, prevSetDNS, prevRoute, prevOrder, prevGetDNS := vpnCoreStartSingBoxSession, vpnCoreSignalSession, processAliveSession, setDNSServersPrivilegedSession, defaultRouteGetSession, networkServiceOrderSession, networkDNSServersSession
+		prevResolve := startupResolveHost
+		t.Cleanup(func() {
+			vpnCoreStartSingBoxSession, vpnCoreSignalSession, processAliveSession, setDNSServersPrivilegedSession, defaultRouteGetSession, networkServiceOrderSession, networkDNSServersSession = prevStart, prevSig, prevAlive, prevSetDNS, prevRoute, prevOrder, prevGetDNS
+			startupResolveHost = prevResolve
+		})
+		vpnCoreStartSingBoxSession = func([]byte, string, int, bool) (int, string, error) { return 4242, strings.Repeat("e", 48), nil }
+		processAliveSession = func(int) (bool, error) { return true, nil }
+		withProcessIdentity(t, "sing-box", started, nil)
+		defaultRouteGetSession = func() ([]byte, error) { return []byte("interface: en0\n"), nil }
+		networkServiceOrderSession = func() ([]byte, error) {
+			return []byte("(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n"), nil
+		}
+		networkDNSServersSession = func(string) ([]byte, error) {
+			return []byte("There aren't any DNS Servers set on Wi-Fi.\n"), nil
+		}
+		setDNSServersPrivilegedSession = func(string, string, int, string, []string) error { return nil }
+		startupResolveHost = func(context.Context, string) ([]string, error) { return nil, errors.New("probe failed") }
+		vpnCoreSignalSession = func(string, string) error { return errors.New("kill refused") }
+
+		oldWait := startupResolveTimeout
+		oldInterval := startupResolveInterval
+		startupResolveTimeout = 20 * time.Millisecond
+		startupResolveInterval = 5 * time.Millisecond
+		t.Cleanup(func() { startupResolveTimeout, startupResolveInterval = oldWait, oldInterval })
+
+		cache, cfgPath := writeStartConfig(t)
+		_, err := Start(cache, cfgPath, model.Profile{}, StartOptions{
+			Mode:             config.RenderModeTun,
+			PrivilegedLaunch: config.PrivilegedLaunchConfig{Mode: config.LaunchModeHelper},
+			SystemDNSServers: []string{"1.1.1.1"},
+			ReadinessHosts:   []string{"probe.example.test"},
+		})
+		if err == nil {
+			t.Fatal("expected Start failure")
+		}
+		got, lerr := LoadCurrent(cache)
+		if lerr != nil || got.PID != 4242 {
+			t.Fatalf("unresolved failed start must persist recovery record even when DNS rollback succeeded: got=%+v err=%v", got, lerr)
+		}
+		if info, serr := os.Stat(CurrentPath(cache)); serr != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("persisted recovery record mode = %o (err=%v), want 0600", info.Mode().Perm(), serr)
+		}
+		if dinfo, serr := os.Stat(RuntimeDir(cache)); serr != nil || dinfo.Mode().Perm() != 0o700 {
+			t.Fatalf("runtime dir mode = %o (err=%v), want 0700", dinfo.Mode().Perm(), serr)
+		}
+		if !errors.Is(err, ErrCleanupUnresolved) {
+			t.Fatalf("expected ErrCleanupUnresolved on unresolved failed start, got %v", err)
+		}
+	})
+
+	t.Run("failed start propagates ErrExist when unrelated stale record occupies cache", func(t *testing.T) {
+		prevStart, prevSig, prevAlive := vpnCoreStartSingBoxSession, vpnCoreSignalSession, processAliveSession
+		t.Cleanup(func() {
+			vpnCoreStartSingBoxSession, vpnCoreSignalSession, processAliveSession = prevStart, prevSig, prevAlive
+		})
+		vpnCoreStartSingBoxSession = func([]byte, string, int, bool) (int, string, error) { return 4243, strings.Repeat("d", 48), nil }
+		processAliveSession = func(int) (bool, error) { return false, nil }
+		withProcessIdentity(t, "sing-box", started, nil)
+		vpnCoreSignalSession = func(string, string) error { return errors.New("kill refused") }
+
+		cache, cfgPath := writeStartConfig(t)
+		existing := CurrentSession{ID: "stale-other", PID: 1111, ProcessComm: "sing-box", ProcessStart: started}
+		if err := SaveCurrent(cache, existing); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Start(cache, cfgPath, model.Profile{}, StartOptions{
+			Mode:             config.RenderModeTun,
+			PrivilegedLaunch: config.PrivilegedLaunchConfig{Mode: config.LaunchModeHelper},
+		})
+		if err == nil || !errors.Is(err, ErrCleanupUnresolved) || !errors.Is(err, os.ErrExist) {
+			t.Fatalf("expected ErrCleanupUnresolved + os.ErrExist, got %v", err)
+		}
+		if got, lerr := LoadCurrent(cache); lerr != nil || got.ID != existing.ID {
+			t.Fatalf("existing record was overwritten: got=%+v err=%v", got, lerr)
+		}
+	})
+
+	t.Run("StopReturned skips consumed helper handle when dead with cleared DNS and surviving sidecars", func(t *testing.T) {
+		prevSig, prevAlive, prevSideAlive, prevSideSig := vpnCoreSignalSession, processAliveSession, sidecarProcessAliveSession, sidecarSignalGroupSession
+		t.Cleanup(func() {
+			vpnCoreSignalSession, processAliveSession, sidecarProcessAliveSession, sidecarSignalGroupSession = prevSig, prevAlive, prevSideAlive, prevSideSig
+		})
+		withProcessIdentity(t, "xray", started, nil)
+		helperSignals := 0
+		vpnCoreSignalSession = func(string, string) error {
+			helperSignals++
+			return errors.New("handle already consumed")
+		}
+		processAliveSession = func(int) (bool, error) { return false, nil }
+		sidecarRunning := true
+		sidecarProcessAliveSession = func(int) (bool, error) { return sidecarRunning, nil }
+		sidecarSignals := 0
+		sidecarSignalGroupSession = func(int, syscall.Signal) error {
+			sidecarSignals++
+			sidecarRunning = false
+			return nil
+		}
+		s := CurrentSession{
+			ID: "r-dead-cleared-dns", PID: 4009, LaunchMode: config.LaunchModeHelper, Handle: strings.Repeat("a", 48),
+			ProcessComm: "sing-box", ProcessStart: started,
+			Sidecars: []SidecarSession{{Name: "xray", PID: 4010, ProcessComm: "xray", ProcessStart: started}},
+		}
+		if err := StopReturned(s); err != nil {
+			t.Fatalf("StopReturned() = %v, want nil", err)
+		}
+		if helperSignals != 0 {
+			t.Fatalf("must NOT signal consumed helper handle when main process is confirmed dead (got %d)", helperSignals)
+		}
+		if sidecarSignals == 0 {
+			t.Fatal("expected surviving sidecar to be stopped")
 		}
 	})
 }

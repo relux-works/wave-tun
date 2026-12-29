@@ -359,3 +359,33 @@ func TestSystemDNSHandoffWebKitNetworkingFlush(t *testing.T) {
 		}
 	})
 }
+
+func TestRestoreSystemDNSHandoffPreservesExplicit8844Baseline(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS-specific DNS handoff")
+	}
+	stubDNSHandoffHost(t)
+	var restored []string
+	setDNSServersPrivilegedSession = func(_ string, _ string, _ int, service string, servers []string) error {
+		if service != "Wi-Fi" {
+			t.Fatalf("service = %q, want Wi-Fi", service)
+		}
+		restored = append([]string(nil), servers...)
+		return nil
+	}
+	cur := CurrentSession{
+		ID:                       "preserve-8844",
+		LaunchMode:               config.LaunchModeHelper,
+		DNSHandoffMode:           dnsHandoffModeFallback,
+		DNSHandoffService:        "Wi-Fi",
+		DNSHandoffServers:        []string{"1.1.1.1"},
+		DNSHandoffRestoreServers: []string{"8.8.4.4"},
+		DNSHandoffRestoreAuto:    false,
+	}
+	if err := restoreSystemDNSHandoff(cur); err != nil {
+		t.Fatalf("restoreSystemDNSHandoff() = %v", err)
+	}
+	if !slices.Equal(restored, []string{"8.8.4.4"}) {
+		t.Fatalf("restored servers = %v, want [8.8.4.4] (must not wipe explicit custom baseline to Empty)", restored)
+	}
+}

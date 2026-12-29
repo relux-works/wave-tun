@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -731,9 +732,239 @@ func TestClearRuntimeStateFilesRespectsProviderAndPreservesLiveVLESS(t *testing.
 	if err := session.SaveCurrent(cache, vlessCur); err != nil {
 		t.Fatal(err)
 	}
-	clearRuntimeStateFiles(context.Background(), []string{cache}, false, false)
+	_ = clearRuntimeStateFiles(context.Background(), []string{cache}, false, false, time.Now().UTC())
 	got, loadErr := session.LoadCurrent(cache)
 	if loadErr != nil || got.ID != vlessCur.ID {
 		t.Fatalf("clearRuntimeStateFiles deleted live VLESS record: got=%+v err=%v", got, loadErr)
+	}
+}
+
+func TestStackTunProviderUnresolvedFailedStartEmitsErrStartOutcomeUnknown(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "xdg-cache"))
+	cfg := config.Default()
+	cfg.CacheDir = filepath.Join(dir, "cache")
+	cfg.Network.Mode = config.RenderModeTun
+	cfg.Servers = map[string]config.ServerConfig{
+		"edge": {
+			Engine:   &config.EngineConfig{Type: config.EngineVLESS},
+			Source:   config.SourceConfig{Mode: config.SourceModeDirect, URL: amneziaTestURI},
+			Profiles: map[string]config.ProfileConfig{"us": {Selector: "USA"}},
+		},
+	}
+	cfgPath := filepath.Join(dir, "config.json")
+	if _, err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	prevRefresh, prevLookup, prevLaunch, prevValidate, prevStart := refreshSourceFunc, lookPathFunc, resolveLaunchModeCLI, validateHelperConfigCLI, startSessionFunc
+	prevStopped, prevLoad, prevStopRet, prevAvail := sessionStoppedFunc, loadCurrentFunc, stopReturnedFunc, vpncoreAvailableCLI
+	t.Cleanup(func() {
+		refreshSourceFunc, lookPathFunc, resolveLaunchModeCLI, validateHelperConfigCLI, startSessionFunc = prevRefresh, prevLookup, prevLaunch, prevValidate, prevStart
+		sessionStoppedFunc, loadCurrentFunc, stopReturnedFunc, vpncoreAvailableCLI = prevStopped, prevLoad, prevStopRet, prevAvail
+	})
+	validateHelperConfigCLI = func([]byte) error { return nil }
+	vpncoreAvailableCLI = func() bool { return false }
+	profile := model.Profile{ID: "p-us", Name: "USA", Protocol: "vless", Host: "203.0.113.10", Port: 443, UUID: "11111111-1111-1111-1111-111111111111", Network: "tcp", Security: "reality", PublicKey: "pub", SNI: "example.com"}
+	refreshSourceFunc = func(config.ProjectConfig) (subscription.CacheSnapshot, error) {
+		return subscription.CacheSnapshot{Profiles: []model.Profile{profile}}, nil
+	}
+	lookPathFunc = func(string) (string, error) { return "/fake/sing-box", nil }
+	resolveLaunchModeCLI = func(string, config.PrivilegedLaunchConfig) (string, error) { return config.LaunchModeHelper, nil }
+	// Simulate failed start that launched PID 9191, failed termination AND failed persistence (no record on disk).
+	startSessionFunc = func(string, string, model.Profile, session.StartOptions) (session.CurrentSession, error) {
+		return session.CurrentSession{ID: "failed-9191", PID: 9191, Handle: strings.Repeat("a", 48), LaunchMode: config.LaunchModeHelper}, errors.Join(errors.New("startup failed"), session.ErrCleanupUnresolved)
+	}
+	sessionStoppedFunc = func(session.CurrentSession) (bool, error) { return false, nil }
+	loadCurrentFunc = func(string) (session.CurrentSession, error) { return session.CurrentSession{}, os.ErrNotExist }
+	stopReturnedCalls := 0
+	stopReturnedFunc = func(session.CurrentSession) error {
+		stopReturnedCalls++
+		return errors.New("direct stop still failed")
+	}
+
+	app := New(&bytes.Buffer{}, &bytes.Buffer{})
+	coord, err := app.buildStackCoordinator(cfg, cfgPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, upErr := coord.Up(context.Background(), "edge/us", stack.UpOptions{})
+	if upErr == nil {
+		t.Fatal("expected Up() failure")
+	}
+	var se *stack.StackError
+	if !errors.As(upErr, &se) || se.Code != stack.RollbackFailed {
+		t.Fatalf("expected RollbackFailed (via ErrStartOutcomeUnknown), got %v", upErr)
+	}
+	if stopReturnedCalls == 0 {
+		t.Fatal("expected StartFunc to directly reconcile returned attempt via stopFailedReplacement/StopReturned")
+	}
+
+	// R3-P0-4: An existing corrupt/occupied record in the target cache must refuse launch BEFORE startSessionFunc runs.
+	if err := os.WriteFile(session.CurrentPath(cfg.CacheDir), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	startCalls := 0
+	startSessionFunc = func(string, string, model.Profile, session.StartOptions) (session.CurrentSession, error) {
+		startCalls++
+		return session.CurrentSession{}, nil
+	}
+	if _, upErr := coord.Up(context.Background(), "edge/us", stack.UpOptions{}); upErr == nil {
+		t.Fatal("expected Up() refusal when cache is occupied by unreadable record")
+	}
+	if startCalls != 0 {
+		t.Fatalf("must NOT invoke startSessionFunc when target cache occupancy is unresolved (calls=%d)", startCalls)
+	}
+}
+
+func TestStackDownInactiveTrackedMemberDoesNotRecycleWebKit(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "xdg-cache"))
+	cfg := config.Default()
+	cfg.CacheDir = filepath.Join(dir, "cache")
+	cfg.Network.Mode = config.RenderModeTun
+	flushTrue := true
+	cfg.DNS.FlushWebKitNetworking = &flushTrue
+	cfg.Servers = map[string]config.ServerConfig{
+		"edge": {
+			Engine:   &config.EngineConfig{Type: config.EngineVLESS},
+			Source:   config.SourceConfig{Mode: config.SourceModeDirect, URL: amneziaTestURI},
+			Profiles: map[string]config.ProfileConfig{"us": {Selector: "USA"}},
+		},
+	}
+	cfgPath := filepath.Join(dir, "config.json")
+	if _, err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Seed active-stack.json with an inactive tracked member (no current-session.json on disk).
+	if err := os.MkdirAll(cfg.CacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stateRaw := `{"Version":1,"Members":[{"Spec":{"Selector":"edge/us","Server":"edge","Profile":"us","Kind":"vless","Role":"egress"},"Active":false,"Status":"inactive"}]}`
+	if err := os.WriteFile(filepath.Join(cfg.CacheDir, "active-stack.json"), []byte(stateRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prevAvail, prevRestore, prevPS, prevRestart := vpncoreAvailableCLI, restoreIdleHostStateCLI, cleanupProcessListFunc, restartWebKitNetworkingCLI
+	t.Cleanup(func() {
+		vpncoreAvailableCLI, restoreIdleHostStateCLI, cleanupProcessListFunc, restartWebKitNetworkingCLI = prevAvail, prevRestore, prevPS, prevRestart
+	})
+	vpncoreAvailableCLI = func() bool { return false }
+	restoreIdleHostStateCLI = func(context.Context) error { return nil }
+	cleanupProcessListFunc = func() ([]byte, error) { return nil, nil }
+	restarts := 0
+	restartWebKitNetworkingCLI = func(string, int) { restarts++ }
+
+	var stdout, stderr bytes.Buffer
+	app := NewWithName(&stdout, &stderr, "wave-tun")
+	if code := app.Run([]string{"down", "--config", cfgPath, "edge/us"}); code != 0 {
+		t.Fatalf("down exit=%d stderr=%q", code, stderr.String())
+	}
+	if restarts != 0 {
+		t.Fatalf("removing inactive tracked member with no stopped session must NOT recycle WebKit (restarts=%d)", restarts)
+	}
+}
+
+type fakeConcurrentStackStopController struct {
+	stackPath   string
+	publishJSON string
+}
+
+func (f fakeConcurrentStackStopController) StartStack(context.Context, []string, stack.StartStackOptions) (stack.StackReport, error) {
+	return stack.StackReport{}, nil
+}
+func (f fakeConcurrentStackStopController) Up(context.Context, string, stack.UpOptions) (stack.StackReport, error) {
+	return stack.StackReport{}, nil
+}
+func (f fakeConcurrentStackStopController) Down(context.Context, string, stack.DownOptions) (stack.StackReport, error) {
+	return stack.StackReport{}, nil
+}
+func (f fakeConcurrentStackStopController) Status(context.Context) (stack.StackStatus, error) {
+	return stack.StackStatus{
+		State: stack.StateActive,
+		Members: []stack.MemberState{{
+			Spec:   stack.MemberSpec{Selector: "edge/us", Server: "edge", Profile: "us", Kind: stack.ProviderVLESS, Role: "egress"},
+			Active: true,
+			Status: "active",
+			PID:    9999,
+		}},
+	}, nil
+}
+func (f fakeConcurrentStackStopController) StopStack(context.Context, stack.DownOptions) (stack.StackReport, error) {
+	// Simulate concurrent activation publishing member B right after StopStack releases its lock.
+	_ = os.WriteFile(f.stackPath, []byte(f.publishJSON), 0o600)
+	return stack.StackReport{State: stack.StateIdle, Verdict: stack.VerdictClose, Transitions: []stack.State{stack.StateStopping, stack.StateIdle}}, nil
+}
+
+func TestMaybeStackStopPreservesConcurrentActivationPublishedAfterStopStack(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "xdg-cache"))
+	cfg := config.Default()
+	cfg.CacheDir = filepath.Join(dir, "cache")
+	cfg.Network.Mode = config.RenderModeTun
+	cfg.Servers = map[string]config.ServerConfig{
+		"edge": {
+			Engine:   &config.EngineConfig{Type: config.EngineVLESS},
+			Source:   config.SourceConfig{Mode: config.SourceModeDirect, URL: amneziaTestURI},
+			Profiles: map[string]config.ProfileConfig{"us": {Selector: "USA"}},
+		},
+	}
+	cfgPath := filepath.Join(dir, "config.json")
+	if _, err := config.SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cfg.CacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stackPath := filepath.Join(cfg.CacheDir, "active-stack.json")
+	if err := os.WriteFile(stackPath, []byte(`{"Version":1,"Members":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	liveState := `{"Version":1,"Members":[{"Spec":{"Selector":"edge/us","Server":"edge","Profile":"us","Kind":"vless","Role":"egress"},"Active":true,"Status":"active","PID":9999}]}`
+
+	prevNew, prevStop, prevRestore, prevAvail := newStackCoordinatorCLI, stopCurrentSessionFunc, restoreIdleHostStateCLI, vpncoreAvailableCLI
+	t.Cleanup(func() {
+		newStackCoordinatorCLI, stopCurrentSessionFunc, restoreIdleHostStateCLI, vpncoreAvailableCLI = prevNew, prevStop, prevRestore, prevAvail
+	})
+	newStackCoordinatorCLI = func(*App, config.ProjectConfig, string, bool) (stackController, error) {
+		return fakeConcurrentStackStopController{stackPath: stackPath, publishJSON: liveState}, nil
+	}
+	stopCalls := 0
+	stopCurrentSessionFunc = func(string, config.PrivilegedLaunchConfig, bool, time.Duration) (*session.CurrentSession, string, error) {
+		stopCalls++
+		return nil, "", nil
+	}
+	restoreCalls := 0
+	restoreIdleHostStateCLI = func(context.Context) error {
+		restoreCalls++
+		return nil
+	}
+	vpncoreAvailableCLI = func() bool { return false }
+
+	var stdout, stderr bytes.Buffer
+	app := NewWithName(&stdout, &stderr, "wave-tun")
+	handled, code := app.maybeStackStop(cfgPath, "", nil, false, time.Second)
+	if !handled || code != 0 {
+		t.Fatalf("maybeStackStop() = (%v, %d), stderr=%q", handled, code, stderr.String())
+	}
+	if stopCalls != 0 || restoreCalls != 0 {
+		t.Fatalf("concurrent activation B was disturbed: stopCalls=%d restoreCalls=%d", stopCalls, restoreCalls)
+	}
+	if raw, err := os.ReadFile(stackPath); err != nil || !strings.Contains(string(raw), `"PID":9999`) {
+		t.Fatalf("concurrent activation active-stack.json was removed/corrupted: %q (err=%v)", raw, err)
+	}
+	// R4-P2-1: Refreshed stop output must NOT claim "all tunnels stopped" while B is active.
+	if strings.Contains(stdout.String(), "all tunnels stopped") || !strings.Contains(stdout.String(), "pid=9999") {
+		t.Fatalf("stop output should reflect concurrent active member B, got:\n%s", stdout.String())
+	}
+
+	// R4-P1-2: Retained inactive member written before stopBegin must NOT suppress idle restoration.
+	past := time.Now().UTC().Add(-time.Minute)
+	inactiveRaw := `{"Version":1,"Members":[{"Spec":{"Selector":"corp/main","Server":"corp","Profile":"main","Kind":"openconnect","Role":"overlay"},"Active":false,"Status":"inactive"}],"UpdatedAt":"` + past.Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(stackPath, []byte(inactiveRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if hasActive, err := stack.StateHasActiveOrUpdatedMembersLocked(stackPath, time.Now().UTC()); err != nil || hasActive {
+		t.Fatalf("retained inactive member should not block idle restoration: hasActive=%v err=%v", hasActive, err)
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"time"
@@ -175,7 +174,7 @@ func (d *serviceDaemon) drainActive() bool {
 		return true
 	}
 	if err := d.removeMaintenanceLease(); err != nil {
-		log.Printf("vpn core: remove expired maintenance lease: %v", err)
+		d.emitAudit(daemonAuditRecord{Event: "maintenance_lease_event", Op: "lease_remove_failed", OK: boolPtr(false), ErrCode: classifyAuditErrCode(err)})
 	}
 	d.setMaintenanceState("", time.Time{})
 	return false
@@ -190,7 +189,7 @@ func (d *serviceDaemon) restoreMaintenanceLease() {
 		return
 	}
 	if err != nil {
-		log.Printf("vpn core: ignore unsafe maintenance runtime directory: %v", err)
+		d.emitAudit(daemonAuditRecord{Event: "maintenance_lease_event", Op: "lease_unsafe", OK: boolPtr(false), ErrCode: "state_error"})
 		return
 	}
 	defer unix.Close(dir)
@@ -199,18 +198,18 @@ func (d *serviceDaemon) restoreMaintenanceLease() {
 		return
 	}
 	if err != nil {
-		log.Printf("vpn core: ignore unreadable maintenance lease: %v", err)
+		d.emitAudit(daemonAuditRecord{Event: "maintenance_lease_event", Op: "lease_unreadable", OK: boolPtr(false), ErrCode: "state_error"})
 		return
 	}
 	file := os.NewFile(uintptr(fd), maintenanceLeaseFilename)
 	defer file.Close()
 	if err := d.verifyMaintenanceFile(fd); err != nil {
-		log.Printf("vpn core: ignore unsafe maintenance lease: %v", err)
+		d.emitAudit(daemonAuditRecord{Event: "maintenance_lease_event", Op: "lease_unsafe", OK: boolPtr(false), ErrCode: "state_error"})
 		return
 	}
 	data, err := io.ReadAll(io.LimitReader(file, 4097))
 	if err != nil {
-		log.Printf("vpn core: ignore unreadable maintenance lease: %v", err)
+		d.emitAudit(daemonAuditRecord{Event: "maintenance_lease_event", Op: "lease_unreadable", OK: boolPtr(false), ErrCode: "state_error"})
 		return
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -221,9 +220,9 @@ func (d *serviceDaemon) restoreMaintenanceLease() {
 	now := time.Now()
 	if len(data) > 4096 || decodeErr != nil || requireJSONEOF(decoder) != nil || !validMaintenanceToken(lease.Token) || offset != 0 || !lease.ExpiresAt.After(now) {
 		// Never log the payload or decoder error, which could contain a token.
-		log.Printf("vpn core: discard expired or malformed maintenance lease")
+		d.emitAudit(daemonAuditRecord{Event: "maintenance_lease_event", Op: "lease_discarded", OK: boolPtr(false), ErrCode: "validation_failed"})
 		if err := unix.Unlinkat(dir, maintenanceLeaseFilename, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("vpn core: remove invalid maintenance lease: %v", err)
+			d.emitAudit(daemonAuditRecord{Event: "maintenance_lease_event", Op: "lease_remove_failed", OK: boolPtr(false), ErrCode: "state_error"})
 		}
 		return
 	}

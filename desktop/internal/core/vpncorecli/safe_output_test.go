@@ -2,6 +2,7 @@ package vpncorecli
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -106,6 +107,35 @@ func TestControlEscapingWriterReportsShortWrites(t *testing.T) {
 		n, err := newControlEscapingWriter(sw).Write([]byte(tc.in))
 		if !errors.Is(err, io.ErrShortWrite) || n != tc.want {
 			t.Fatalf("Write(%q) limit %d = (%d, %v), want (%d, ErrShortWrite)", tc.in, tc.limit, n, err, tc.want)
+		}
+	}
+}
+
+func TestRunDaemonEmitsClosedJSONLAndNeverLeaksFlagsOrRawErrors(t *testing.T) {
+	const secretFlag = "SECRET_DAEMON_ARG_999111"
+	for _, args := range [][]string{
+		{"_daemon", "--unknown-flag=" + secretFlag},
+		{"_daemon", "--binary-sha256", secretFlag, "--manifest-sha256", strings.Repeat("a", 64)},
+		{"_daemon", "--binary-sha256", strings.Repeat("a", 64), "--manifest-sha256", strings.Repeat("b", 64), secretFlag},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := New(&stdout, &stderr).Run(args)
+		if code != 2 {
+			t.Fatalf("%v exit=%d want 2", args, code)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("%v wrote unexpected stdout: %q", args, stdout.String())
+		}
+		out := stderr.String()
+		if strings.Contains(out, secretFlag) || strings.Contains(out, "flag provided") {
+			t.Fatalf("%v leaked raw flag/secret to daemon stderr: %q", args, out)
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &rec); err != nil {
+			t.Fatalf("%v daemon stderr is not valid JSONL: %v (%q)", args, err, out)
+		}
+		if rec["event"] != "daemon_start_failed" || rec["err_code"] != "invalid_args" {
+			t.Fatalf("%v unexpected JSONL record: %+v", args, rec)
 		}
 	}
 }

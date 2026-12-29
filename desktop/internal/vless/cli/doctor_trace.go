@@ -79,6 +79,12 @@ func newDiagnosticsDeps(path string, timeout time.Duration) diag.Deps {
 		}
 		if len(cfg.Servers) == 0 {
 			c.Auth = append(c.Auth, diagnosticAuth("default", cfg))
+			if cfg.EngineType() != config.EngineOpenConnect {
+				c.ProxyDNSChecked = true
+				if w := proxyDNSTransportWarning(cfg, cfg.EngineType()); w != "" {
+					c.ProxyDNSWarnings = append(c.ProxyDNSWarnings, "default: "+w)
+				}
+			}
 		} else {
 			names := make([]string, 0, len(cfg.Servers))
 			for name := range cfg.Servers {
@@ -92,6 +98,29 @@ func newDiagnosticsDeps(path string, timeout time.Duration) diag.Deps {
 					continue
 				}
 				c.Auth = append(c.Auth, diagnosticAuth(name, e))
+				if isOpenConnectServerCLI(cfg.Servers[name]) {
+					continue
+				}
+				c.ProxyDNSChecked = true
+				srv := cfg.Servers[name]
+				if len(srv.Profiles) > 0 {
+					profNames := make([]string, 0, len(srv.Profiles))
+					for pName := range srv.Profiles {
+						profNames = append(profNames, pName)
+					}
+					sort.Strings(profNames)
+					for _, pName := range profNames {
+						pe, _, perr := cfg.Effective(config.SelectionOptions{Server: name, Profile: pName, AllowMissingProfile: true})
+						if perr != nil {
+							continue
+						}
+						if w := proxyDNSTransportWarning(pe, pe.EngineType()); w != "" {
+							c.ProxyDNSWarnings = append(c.ProxyDNSWarnings, name+"/"+pName+": "+w)
+						}
+					}
+				} else if w := proxyDNSTransportWarning(e, e.EngineType()); w != "" {
+					c.ProxyDNSWarnings = append(c.ProxyDNSWarnings, name+": "+w)
+				}
 			}
 		}
 		return c

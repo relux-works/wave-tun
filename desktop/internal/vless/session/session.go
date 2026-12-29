@@ -27,9 +27,7 @@ const (
 	logFilePrefix              = "sing-box-session-"
 	metadataFilePrefix         = "session-"
 	runtimeFileName            = "current-session.json"
-	startupResolveTimeout      = 8 * time.Second
 	startupProxyResolveTimeout = 12 * time.Second
-	startupResolveInterval     = 300 * time.Millisecond
 	resolveProbeTimeout        = 1500 * time.Millisecond
 	resolveProxyProbeTimeout   = 3 * time.Second
 	resolveProbeSuccesses      = 2
@@ -40,6 +38,8 @@ const (
 )
 
 var (
+	startupResolveTimeout  = 8 * time.Second
+	startupResolveInterval = 300 * time.Millisecond
 	execLookPath           = exec.LookPath
 	execCommand            = exec.Command
 	launchdPIDSession      = launchdPID
@@ -200,7 +200,7 @@ func Start(cacheDir, configPath string, profile model.Profile, options StartOpti
 	if err := os.MkdirAll(SessionsDir(cacheDir), 0o755); err != nil {
 		return CurrentSession{}, notStarted(err)
 	}
-	if err := os.MkdirAll(RuntimeDir(cacheDir), 0o755); err != nil {
+	if err := os.MkdirAll(RuntimeDir(cacheDir), 0o700); err != nil {
 		return CurrentSession{}, notStarted(err)
 	}
 
@@ -275,6 +275,7 @@ func Start(cacheDir, configPath string, profile model.Profile, options StartOpti
 	session.Sidecars = sidecars
 
 	var release func() error
+	var ownedCmd *exec.Cmd
 	switch launchMode {
 	case config.LaunchModeHelper:
 		_ = logFile.Close()
@@ -313,24 +314,45 @@ func Start(cacheDir, configPath string, profile model.Profile, options StartOpti
 			return session, errors.Join(err, stopErr)
 		}
 		session.PID = cmd.Process.Pid
+		ownedCmd = cmd
 		release = cmd.Process.Release
 	}
 
-	// Startup error paths below stop the process with stopStartedSession.
-	// That is safe even before identity checks pass. In direct and sudo modes
-	// this invocation holds the unreaped cmd.Process, so the PID cannot belong
-	// to an unrelated process yet. In helper mode killHelperSession signals by
-	// the opaque handle of the child the hardened vpn-core still holds, never
-	// by PID, and refuses a record without a handle.
-	if err := recordProcessIdentity(&session); err != nil {
-		stopErr := stopStartedSession(session)
-		if release != nil {
+	cleanupFailedStart := func(clearRecord bool) error {
+		stopErr := stopOwnedStartedSession(ownedCmd, &session)
+		if ownedCmd == nil && release != nil {
 			_ = release()
 		}
+		if stopErr != nil {
+			// Persist EVERY unresolved failed start (whether child termination
+			// or DNS rollback failed) with 0600 permissions, propagating ALL
+			// persistence errors (including os.ErrExist when another record
+			// already occupies the slot) so callers never mistake a missing or
+			// unrelated record for confirmed exit.
+			if persistErr := SaveCurrentIfAbsent(cacheDir, session); persistErr != nil {
+				if existing, lerr := LoadCurrent(cacheDir); lerr != nil || !SameSession(existing, session) {
+					return errors.Join(stopErr, fmt.Errorf("persist failed-start recovery record: %w", persistErr))
+				}
+			}
+			return stopErr
+		}
+		if clearRecord {
+			_ = ClearCurrent(cacheDir)
+		}
+		return nil
+	}
+
+	// Startup error paths below stop the process with stopOwnedStartedSession.
+	// In direct and sudo modes this invocation holds the unreaped ownedCmd, so
+	// pre-identity termination kills and reaps that exact child directly. In
+	// helper mode killHelperSession signals by the opaque handle the hardened
+	// vpn-core still holds, never by PID, and refuses a record without a handle.
+	if err := recordProcessIdentity(&session); err != nil {
+		stopErr := cleanupFailedStart(false)
 		return failedStart(session, stopErr, err)
 	}
 	if err := saveJSON(metadataPath, session); err != nil {
-		stopErr := stopStartedSession(session)
+		stopErr := cleanupFailedStart(false)
 		return failedStart(session, stopErr, err)
 	}
 
@@ -343,11 +365,7 @@ func Start(cacheDir, configPath string, profile model.Profile, options StartOpti
 			}
 			return session, errors.Join(err, persistErr)
 		}
-		stopErr := stopStartedSession(session)
-		_ = ClearCurrent(cacheDir)
-		if release != nil {
-			_ = release()
-		}
+		stopErr := cleanupFailedStart(true)
 		if last := LastRelevantLogLine(logPath); last != "" {
 			return failedStart(session, stopErr, fmt.Errorf("sing-box exited during startup: %s; inspect %s", last, logPath))
 		}
@@ -356,15 +374,13 @@ func Start(cacheDir, configPath string, profile model.Profile, options StartOpti
 	if pid > 0 && pid != session.PID {
 		session.PID = pid
 		if err := recordProcessIdentity(&session); err != nil {
-			stopErr := stopStartedSession(session)
-			_ = ClearCurrent(cacheDir)
+			stopErr := cleanupFailedStart(true)
 			return failedStart(session, stopErr, err)
 		}
 	}
 
 	if err := applySystemDNSHandoff(&session, options); err != nil {
-		stopErr := stopStartedSession(session)
-		_ = ClearCurrent(cacheDir)
+		stopErr := cleanupFailedStart(true)
 		return failedStart(session, stopErr, fmt.Errorf("configure system DNS: %w", err))
 	}
 	readinessTimeout := startupResolveTimeout
@@ -372,18 +388,17 @@ func Start(cacheDir, configPath string, profile model.Profile, options StartOpti
 		readinessTimeout = startupProxyResolveTimeout
 	}
 	if err := waitForStartupDNSReadiness(session, options, readinessTimeout, startupResolveInterval); err != nil {
-		stopErr := stopStartedSession(session)
-		_ = ClearCurrent(cacheDir)
+		stopErr := cleanupFailedStart(true)
 		return failedStart(session, stopErr, err)
 	}
 
 	if err := saveJSON(metadataPath, session); err != nil {
-		stopErr := stopStartedSession(session)
+		stopErr := cleanupFailedStart(false)
 		return failedStart(session, stopErr, err)
 	}
 
 	if err := SaveCurrent(cacheDir, session); err != nil {
-		stopErr := stopStartedSession(session)
+		stopErr := cleanupFailedStart(false)
 		return failedStart(session, stopErr, err)
 	}
 	if release != nil {
@@ -404,6 +419,43 @@ func Stop(cacheDir string, launch config.PrivilegedLaunchConfig, force bool, tim
 	return stopResolved(cacheDir, current, force, timeout, func() error { return ClearCurrent(cacheDir) })
 }
 
+func preflightSidecarIdentities(sidecars []SidecarSession) error {
+	for _, sc := range sidecars {
+		if _, err := sidecarAlive(sc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func preflightStopEligibility(current CurrentSession) error {
+	switch current.LaunchMode {
+	case config.LaunchModeHelper:
+		if current.Handle == "" {
+			return fmt.Errorf("legacy helper session has no opaque handle; helper-mode stop is refused and this client has no safe direct fallback—stop the pre-PR-B session with the previous client before upgrading")
+		}
+	case config.LaunchModeLaunchd:
+		if strings.TrimSpace(current.LaunchLabel) == "" {
+			return fmt.Errorf("%w: record label %q", errLaunchdLabelMismatch, current.LaunchLabel)
+		}
+	default:
+		if current.PID <= 0 {
+			return fmt.Errorf("invalid sing-box pid %d", current.PID)
+		}
+	}
+	return nil
+}
+
+func clearDNSHandoffRecord(current *CurrentSession) {
+	current.DNSHandoffMode = ""
+	current.DNSHandoffService = ""
+	current.DNSHandoffServiceID = ""
+	current.DNSHandoffInterface = ""
+	current.DNSHandoffServers = nil
+	current.DNSHandoffRestoreServers = nil
+	current.DNSHandoffRestoreAuto = false
+}
+
 // stopResolved stops the given session and then calls clear to drop its record. It never reads
 // the current record again, so a caller can bind the stop to a session it has already checked.
 func stopResolved(cacheDir string, current CurrentSession, force bool, timeout time.Duration, clear func() error) (CurrentSession, string, error) {
@@ -414,11 +466,13 @@ func stopResolved(cacheDir string, current CurrentSession, force bool, timeout t
 	if pid > 0 {
 		current.PID = pid
 	}
+	if err := preflightSidecarIdentities(current.Sidecars); err != nil {
+		return CurrentSession{}, "", err
+	}
 	if !alive {
-		if err := stopSidecars(current.Sidecars, force, timeout); err != nil {
-			return CurrentSession{}, "", err
-		}
-		if err := restoreSystemDNSHandoff(current); err != nil {
+		restoreErr := restoreSystemDNSHandoff(current)
+		sidecarErr := stopSidecars(current.Sidecars, force, timeout)
+		if err := errors.Join(sidecarErr, restoreErr); err != nil {
 			return CurrentSession{}, "", err
 		}
 		if err := clear(); err != nil {
@@ -426,16 +480,24 @@ func stopResolved(cacheDir string, current CurrentSession, force bool, timeout t
 		}
 		return current, "stale", nil
 	}
+	if err := preflightStopEligibility(current); err != nil {
+		return CurrentSession{}, "", err
+	}
+
+	// Restore host DNS BEFORE stopping sing-box / tearing down utun so host
+	// queries never hit a dead TUN resolver window. Always attempt tunnel and
+	// sidecar teardown even if DNS restoration fails, retaining the record on
+	// any error so retry/cleanup can converge.
+	restoreErr := restoreSystemDNSHandoff(current)
 
 	switch current.LaunchMode {
 	case config.LaunchModeHelper:
-		if err := stopHelperSession(current, force, timeout); err != nil {
-			return CurrentSession{}, "", err
+		stopErr := stopHelperSession(current, force, timeout)
+		var sidecarErr error
+		if stopErr == nil {
+			sidecarErr = stopSidecars(current.Sidecars, force, timeout)
 		}
-		if err := stopSidecars(current.Sidecars, force, timeout); err != nil {
-			return CurrentSession{}, "", err
-		}
-		if err := restoreSystemDNSHandoff(current); err != nil {
+		if err := errors.Join(stopErr, sidecarErr, restoreErr); err != nil {
 			return CurrentSession{}, "", err
 		}
 		if err := clear(); err != nil {
@@ -443,13 +505,12 @@ func stopResolved(cacheDir string, current CurrentSession, force bool, timeout t
 		}
 		return current, "stopped", nil
 	case config.LaunchModeLaunchd:
-		if err := stopLaunchdSessionFunc(current, timeout); err != nil {
-			return CurrentSession{}, "", err
+		stopErr := stopLaunchdSessionFunc(current, timeout)
+		var sidecarErr error
+		if stopErr == nil {
+			sidecarErr = stopSidecars(current.Sidecars, force, timeout)
 		}
-		if err := stopSidecars(current.Sidecars, force, timeout); err != nil {
-			return CurrentSession{}, "", err
-		}
-		if err := restoreSystemDNSHandoff(current); err != nil {
+		if err := errors.Join(stopErr, sidecarErr, restoreErr); err != nil {
 			return CurrentSession{}, "", err
 		}
 		if err := clear(); err != nil {
@@ -457,7 +518,7 @@ func stopResolved(cacheDir string, current CurrentSession, force bool, timeout t
 		}
 		return current, "stopped", nil
 	default:
-		return stopProcessSession(cacheDir, current, force, timeout, clear)
+		return stopProcessSession(cacheDir, current, force, timeout, clear, restoreErr)
 	}
 }
 
@@ -609,10 +670,10 @@ func removeCurrentRecord(cacheDir string) error {
 // runtime/current.lock). Every write and removal of the current-session record takes it, so a
 // compare-and-remove cannot be split by another writer in this or another vless-tun process.
 func withCurrentRecordLock(cacheDir string, fn func() error) error {
-	if err := os.MkdirAll(RuntimeDir(cacheDir), 0o755); err != nil {
+	if err := os.MkdirAll(RuntimeDir(cacheDir), 0o700); err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(filepath.Join(RuntimeDir(cacheDir), "current.lock"), os.O_RDWR|os.O_CREATE, 0o644)
+	lock, err := os.OpenFile(filepath.Join(RuntimeDir(cacheDir), "current.lock"), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return err
 	}
@@ -988,7 +1049,28 @@ func stopSidecar(sidecar SidecarSession, force bool, timeout time.Duration) erro
 	if !alive {
 		return nil
 	}
-	return sidecarSignalGroupSession(sidecar.PID, syscall.SIGKILL)
+	if err := sidecarSignalGroupSession(sidecar.PID, syscall.SIGKILL); err != nil {
+		return err
+	}
+	killDeadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(killDeadline) {
+		alive, err = sidecarAlive(sidecar)
+		if err != nil {
+			return err
+		}
+		if !alive {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	alive, err = sidecarAlive(sidecar)
+	if err != nil {
+		return err
+	}
+	if !alive {
+		return nil
+	}
+	return fmt.Errorf("sidecar %q pid %d did not exit after SIGKILL", sidecar.Name, sidecar.PID)
 }
 
 func safeSidecarName(value string) string {
@@ -1010,9 +1092,25 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func stopProcessSession(cacheDir string, current CurrentSession, force bool, timeout time.Duration, clear func() error) (CurrentSession, string, error) {
+func stopProcessSession(cacheDir string, current CurrentSession, force bool, timeout time.Duration, clear func() error, restoreErr error) (CurrentSession, string, error) {
+	// Re-verify process identity right before SIGTERM to close any PID-reuse window
+	// opened during host DNS restoration.
+	alive, _, err := SessionAlive(current)
+	if err != nil {
+		return CurrentSession{}, "", errors.Join(err, restoreErr)
+	}
+	if !alive {
+		sidecarErr := stopSidecars(current.Sidecars, true, timeout)
+		if err := errors.Join(sidecarErr, restoreErr); err != nil {
+			return CurrentSession{}, "", err
+		}
+		if err := clear(); err != nil {
+			return CurrentSession{}, "", err
+		}
+		return current, "stopped", nil
+	}
 	if err := signalProcessGroupSession(current.PID, syscall.SIGTERM); err != nil {
-		return CurrentSession{}, "", err
+		return CurrentSession{}, "", errors.Join(err, restoreErr)
 	}
 	grace := timeout
 	if grace <= 0 || grace > 3*time.Second {
@@ -1022,13 +1120,11 @@ func stopProcessSession(cacheDir string, current CurrentSession, force bool, tim
 	for time.Now().Before(deadline) {
 		alive, _, err := SessionAlive(current)
 		if err != nil {
-			return CurrentSession{}, "", err
+			return CurrentSession{}, "", errors.Join(err, restoreErr)
 		}
 		if !alive {
-			if err := stopSidecars(current.Sidecars, true, grace); err != nil {
-				return CurrentSession{}, "", err
-			}
-			if err := restoreSystemDNSHandoff(current); err != nil {
+			sidecarErr := stopSidecars(current.Sidecars, true, grace)
+			if err := errors.Join(sidecarErr, restoreErr); err != nil {
 				return CurrentSession{}, "", err
 			}
 			if err := clear(); err != nil {
@@ -1038,19 +1134,32 @@ func stopProcessSession(cacheDir string, current CurrentSession, force bool, tim
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
+	// Re-verify process identity immediately before SIGKILL.
+	alive, _, err = SessionAlive(current)
+	if err != nil {
+		return CurrentSession{}, "", errors.Join(err, restoreErr)
+	}
+	if !alive {
+		sidecarErr := stopSidecars(current.Sidecars, true, 1500*time.Millisecond)
+		if err := errors.Join(sidecarErr, restoreErr); err != nil {
+			return CurrentSession{}, "", err
+		}
+		if err := clear(); err != nil {
+			return CurrentSession{}, "", err
+		}
+		return current, "stopped", nil
+	}
 	if err := signalProcessGroupSession(current.PID, syscall.SIGKILL); err != nil {
-		return CurrentSession{}, "", err
+		return CurrentSession{}, "", errors.Join(err, restoreErr)
 	}
 	for i := 0; i < 15; i++ {
 		alive, _, err := SessionAlive(current)
 		if err != nil {
-			return CurrentSession{}, "", err
+			return CurrentSession{}, "", errors.Join(err, restoreErr)
 		}
 		if !alive {
-			if err := stopSidecars(current.Sidecars, true, 1500*time.Millisecond); err != nil {
-				return CurrentSession{}, "", err
-			}
-			if err := restoreSystemDNSHandoff(current); err != nil {
+			sidecarErr := stopSidecars(current.Sidecars, true, 1500*time.Millisecond)
+			if err := errors.Join(sidecarErr, restoreErr); err != nil {
 				return CurrentSession{}, "", err
 			}
 			if err := clear(); err != nil {
@@ -1061,7 +1170,7 @@ func stopProcessSession(cacheDir string, current CurrentSession, force bool, tim
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	return current, "timeout", fmt.Errorf("failed to stop sing-box pid %d", current.PID)
+	return current, "timeout", errors.Join(fmt.Errorf("failed to stop sing-box pid %d", current.PID), restoreErr)
 }
 
 // failedStart reports a start that failed after its process was launched and then stopped. The
@@ -1069,10 +1178,14 @@ func stopProcessSession(cacheDir string, current CurrentSession, force bool, tim
 // before it starts anything else; a failed stop is joined to the error.
 func failedStart(session CurrentSession, stopErr, err error) (CurrentSession, error) {
 	if stopErr != nil {
-		return session, errors.Join(err, fmt.Errorf("stopping the failed start also failed: %w", stopErr))
+		return session, errors.Join(err, ErrCleanupUnresolved, fmt.Errorf("stopping the failed start also failed: %w", stopErr))
 	}
 	return session, err
 }
+
+// ErrCleanupUnresolved marks a failed Start error whose automatic teardown
+// could not confirm full process, sidecar, or DNS handoff cleanup.
+var ErrCleanupUnresolved = errors.New("failed-start cleanup did not confirm full teardown")
 
 // ErrNothingStarted marks a Start error that proves nothing of that start is left running: it
 // failed before any process was launched, the helper refused the start, or the process failed
@@ -1112,31 +1225,66 @@ func SessionStopped(current CurrentSession) (bool, error) {
 
 // StopReturned stops a session that a failed Start returned, through what that start recorded: the
 // helper's opaque handle, or the process group only while the recorded process identity still
-// matches; then its sidecars. It never reads or writes the current-session record.
+// matches; then its sidecars and any pending DNS handoff rollback. It never reads or writes the
+// current-session record.
 func StopReturned(current CurrentSession) error {
-	if current.LaunchMode != config.LaunchModeHelper {
+	if err := preflightSidecarIdentities(current.Sidecars); err != nil {
+		return err
+	}
+	if current.LaunchMode == config.LaunchModeHelper {
+		if current.Handle == "" {
+			return errors.New("the helper returned no handle for this start; it cannot be stopped from here")
+		}
+		// Check main-process liveness whenever recorded process identity or pending
+		// DNS handoff is present (independent of whether DNS was already cleared)
+		// so a confirmed-dead helper child with surviving sidecars never re-signals
+		// an already-consumed handle.
+		if (current.ProcessComm != "" && !current.ProcessStart.IsZero()) || len(current.DNSHandoffServers) > 0 {
+			var (
+				alive bool
+				err   error
+			)
+			if current.ProcessComm != "" && !current.ProcessStart.IsZero() {
+				alive, _, err = SessionAlive(current)
+			} else if current.PID > 0 {
+				alive, err = processAliveSession(current.PID)
+			}
+			if err != nil {
+				return err
+			}
+			if !alive {
+				restoreErr := restoreSystemDNSHandoff(current)
+				sidecarErr := stopSidecars(current.Sidecars, true, 1500*time.Millisecond)
+				return errors.Join(sidecarErr, restoreErr)
+			}
+		}
+	} else {
 		alive, _, err := SessionAlive(current)
 		if err != nil {
 			return err
 		}
 		if !alive {
-			return stopSidecars(current.Sidecars, true, 1500*time.Millisecond)
+			restoreErr := restoreSystemDNSHandoff(current)
+			sidecarErr := stopSidecars(current.Sidecars, true, 1500*time.Millisecond)
+			return errors.Join(sidecarErr, restoreErr)
 		}
-	} else if current.Handle == "" {
-		return errors.New("the helper returned no handle for this start; it cannot be stopped from here")
 	}
-	return stopStartedSession(current)
+	return stopOwnedStartedSession(nil, &current)
 }
 
-// SaveCurrentIfAbsent records the session as current only when no current record exists, so it
-// never overwrites another session's record.
+// SaveCurrentIfAbsent records the session as current (mode 0600 per SPEC-002)
+// only when no current record exists, so it never overwrites another session's
+// record.
 func SaveCurrentIfAbsent(cacheDir string, current CurrentSession) error {
 	data, err := json.MarshalIndent(current, "", "  ")
 	if err != nil {
 		return err
 	}
 	return withCurrentRecordLock(cacheDir, func() error {
-		f, err := os.OpenFile(CurrentPath(cacheDir), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err := os.MkdirAll(filepath.Dir(CurrentPath(cacheDir)), 0o700); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(CurrentPath(cacheDir), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			return err
 		}
@@ -1146,6 +1294,29 @@ func SaveCurrentIfAbsent(cacheDir string, current CurrentSession) error {
 			return err
 		}
 		return f.Close()
+	})
+}
+
+// ClearCurrentIfInactive removes the current session record under
+// withCurrentRecordLock ONLY when the recorded session has no pending DNS
+// handoff and both its main process and every sidecar are confirmed stopped.
+func ClearCurrentIfInactive(cacheDir string) error {
+	return withCurrentRecordLock(cacheDir, func() error {
+		current, err := LoadCurrent(cacheDir)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if len(current.DNSHandoffServers) > 0 {
+			return nil
+		}
+		stopped, err := SessionStopped(current)
+		if err != nil || !stopped {
+			return err
+		}
+		return removeCurrentRecord(cacheDir)
 	})
 }
 
@@ -1191,33 +1362,89 @@ func clearCurrentIfSame(cacheDir string, expected CurrentSession) error {
 	})
 }
 
+func stopOwnedCmd(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	if err := signalProcessGroupSession(cmd.Process.Pid, syscall.SIGKILL); err != nil {
+		_ = cmd.Process.Kill()
+	}
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+	select {
+	case <-waitCh:
+		return nil
+	case <-time.After(1500 * time.Millisecond):
+		return fmt.Errorf("timeout waiting for owned sing-box pid %d to exit after SIGKILL", cmd.Process.Pid)
+	}
+}
+
 func stopStartedSession(current CurrentSession) error {
-	restoreErr := restoreSystemDNSHandoff(current)
+	return stopOwnedStartedSession(nil, &current)
+}
+
+func stopOwnedStartedSession(ownedCmd *exec.Cmd, current *CurrentSession) error {
+	if err := preflightSidecarIdentities(current.Sidecars); err != nil {
+		return err
+	}
+	restoreErr := restoreSystemDNSHandoff(*current)
+	if restoreErr == nil {
+		clearDNSHandoffRecord(current)
+	}
 	var stopErr error
 	switch current.LaunchMode {
 	case config.LaunchModeHelper:
-		if err := killHelperSession(current); err != nil {
+		if err := killHelperSession(*current); err != nil {
 			stopErr = err
 		}
 	case config.LaunchModeLaunchd:
-		if err := stopLaunchdSessionFunc(current, 1500*time.Millisecond); err != nil {
+		if err := stopLaunchdSessionFunc(*current, 1500*time.Millisecond); err != nil {
 			stopErr = err
 		}
 	default:
-		if err := signalProcessGroupSession(current.PID, syscall.SIGKILL); err != nil {
-			stopErr = err
+		if ownedCmd != nil && ownedCmd.Process != nil {
+			if err := stopOwnedCmd(ownedCmd); err != nil {
+				stopErr = err
+			}
+		} else {
+			alive, _, aliveErr := SessionAlive(*current)
+			if aliveErr != nil {
+				stopErr = aliveErr
+			} else if alive {
+				if err := signalProcessGroupSession(current.PID, syscall.SIGKILL); err != nil {
+					stopErr = err
+				} else {
+					exited := false
+					deadline := time.Now().Add(1500 * time.Millisecond)
+					for time.Now().Before(deadline) {
+						a, _, aerr := SessionAlive(*current)
+						if aerr != nil {
+							stopErr = aerr
+							break
+						}
+						if !a {
+							exited = true
+							break
+						}
+						time.Sleep(50 * time.Millisecond)
+					}
+					if stopErr == nil && !exited {
+						if a, _, aerr := SessionAlive(*current); aerr != nil {
+							stopErr = aerr
+						} else if a {
+							stopErr = fmt.Errorf("timeout waiting for sing-box pid %d to exit after SIGKILL", current.PID)
+						}
+					}
+				}
+			}
 		}
 	}
 	if err := stopSidecars(current.Sidecars, true, 1500*time.Millisecond); err != nil && stopErr == nil {
 		stopErr = err
 	}
-	if stopErr != nil {
-		return stopErr
-	}
-	if restoreErr != nil {
-		return restoreErr
-	}
-	return nil
+	return errors.Join(stopErr, restoreErr)
 }
 
 // recordStartOptions copies into a session record the start options a later

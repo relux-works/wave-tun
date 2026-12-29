@@ -785,3 +785,60 @@ func TestStopStackAndDownConvergeStaleTrackedOverlayOnFirstStop(t *testing.T) {
 		}
 	})
 }
+
+func TestEmptyActiveStackStateUnlinkedAndRemoveStateUnderLockProtectsConcurrentState(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "active-stack.json")
+
+	// Seed a legacy empty active-stack.json (Members: null) and verify no-op Down() unlinks it while preserving .lock.
+	if err := os.WriteFile(statePath, []byte(`{"Version":1,"Members":null}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	egressSpec := MemberSpec{Selector: "egress/us", Server: "egress", Profile: "us", Kind: ProviderXray, Role: "egress"}
+	p := &fakeProvider{kind: ProviderXray}
+	c := NewCoordinator(CoordinatorOptions{
+		Providers: map[ProviderKind]TunnelProvider{ProviderXray: p},
+		Resolve: func(_ context.Context, sel string) (MemberSpec, error) {
+			if sel == "egress/us" {
+				return egressSpec, nil
+			}
+			return MemberSpec{}, errors.New("unknown")
+		},
+		Configured: []MemberSpec{egressSpec},
+		StatePath:  statePath,
+	})
+	rep, err := c.Down(context.Background(), "egress/us", DownOptions{})
+	if err != nil || rep.State != StateIdle || len(rep.Transitions) != 0 {
+		t.Fatalf("no-op Down() = %+v err=%v, want idle with 0 transitions", rep, err)
+	}
+	if _, err := os.Lstat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected legacy empty active-stack.json unlinked on no-op Down(), got %v", err)
+	}
+	if _, err := os.Stat(statePath + ".lock"); err != nil {
+		t.Fatalf("active-stack.json.lock must remain present: %v", err)
+	}
+
+	// RemoveStateUnderLock refuses removal when allow() returns false (e.g. concurrent live publication).
+	if err := writeState(statePath, ActiveStackState{Version: 1, Members: []MemberState{{Spec: egressSpec, Active: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveStateUnderLock(context.Background(), statePath, func(st ActiveStackState) bool {
+		return len(st.Members) == 0
+	}); err != nil {
+		t.Fatalf("RemoveStateUnderLock(deny) = %v", err)
+	}
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("concurrent live active-stack.json was removed: %v", err)
+	}
+
+	// RemoveStateUnderLock fails closed on malformed / version-0 state files.
+	if err := os.WriteFile(statePath, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveStateUnderLock(context.Background(), statePath, func(ActiveStackState) bool { return true }); err == nil {
+		t.Fatal("expected RemoveStateUnderLock to refuse version-0 {} state file")
+	}
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("malformed active-stack.json should be preserved on refusal: %v", err)
+	}
+}

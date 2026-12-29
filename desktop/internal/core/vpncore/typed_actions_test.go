@@ -185,12 +185,27 @@ func TestNetworkSetupValidationHasPositiveAndNegativeControls(t *testing.T) {
 }
 
 func TestResolverCleanupRemovesOnlyMarkedRegularFiles(t *testing.T) {
-	// This proves cleanup removes the two owned marker families while leaving unmarked files and symlinks untouched.
-	dir := t.TempDir()
+	// This proves cleanup removes only exact owned marker families while leaving
+	// near-match/foreign files and symlinks untouched.
+	dir := resolvedTempDir(t)
 	marked := filepath.Join(dir, "marked")
+	markedLabeled := filepath.Join(dir, "marked-labeled")
 	public := filepath.Join(dir, "public")
+	publicExtra := filepath.Join(dir, "public-extra")
+	shimForeign := filepath.Join(dir, "shim-foreign")
+	shimEmptyLabel := filepath.Join(dir, "shim-empty-label")
+	shimCtrl := filepath.Join(dir, "shim-ctrl")
 	unmarked := filepath.Join(dir, "unmarked")
-	for path, data := range map[string]string{marked: "# Added by openconnect-tun DNS shim\nnameserver 1.1.1.1\n", public: "# Added by openconnect-tun public bypass x\n", unmarked: "nameserver 8.8.8.8\n"} {
+	for path, data := range map[string]string{
+		marked:         "# Added by openconnect-tun DNS shim\nnameserver 1.1.1.1\n",
+		markedLabeled:  "# Added by openconnect-tun DNS shim (corp-outside)\nnameserver 10.0.0.1\n",
+		public:         "# Added by openconnect-tun public bypass\n",
+		publicExtra:    "# Added by openconnect-tun public bypass x\n",
+		shimForeign:    "# Added by openconnect-tun DNS shim-foreign\n",
+		shimEmptyLabel: "# Added by openconnect-tun DNS shim ()\n",
+		shimCtrl:       "# Added by openconnect-tun DNS shim (\x1b[31m)\n",
+		unmarked:       "nameserver 8.8.8.8\n",
+	} {
 		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -205,14 +220,14 @@ func TestResolverCleanupRemovesOnlyMarkedRegularFiles(t *testing.T) {
 	if err := newServiceDaemon(ServiceConfig{}, 501, 20).handleResolverCleanup(); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{marked, public} {
+	for _, path := range []string{marked, markedLabeled, public} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("%s still exists: %v", path, err)
 		}
 	}
-	for _, path := range []string{unmarked, link} {
+	for _, path := range []string{publicExtra, shimForeign, shimEmptyLabel, shimCtrl, unmarked, link} {
 		if _, err := os.Lstat(path); err != nil {
-			t.Fatalf("%s removed: %v", path, err)
+			t.Fatalf("%s was erroneously removed: %v", path, err)
 		}
 	}
 }

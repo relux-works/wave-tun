@@ -297,18 +297,29 @@ func TestPrimitiveDNSAndRouteRoundTrip(t *testing.T) {
 	stateDir := resolvedTempDir(t)
 	oldContext, oldOrder, oldResolver, oldRoute := execCommandContextVPNCore, networkServiceOrderVPNCore, resolverDirVPNCore, runNetRouteVPNCore
 	oldDNSState, oldPACState, oldFCState := dnsHandoffStatePathVPNCore, pacBackupPathVPNCore, legacyFailClosedStatePathVPNCore
-	oldInspect, oldLive := inspectHostNetVPNCore, liveProcessCheckVPNCore
+	oldInspect, oldLive, oldFlush := inspectHostNetVPNCore, liveProcessCheckVPNCore, flushDNSCacheVPNCore
 	defer func() {
 		execCommandContextVPNCore, networkServiceOrderVPNCore, resolverDirVPNCore, runNetRouteVPNCore = oldContext, oldOrder, oldResolver, oldRoute
 		dnsHandoffStatePathVPNCore, pacBackupPathVPNCore, legacyFailClosedStatePathVPNCore = oldDNSState, oldPACState, oldFCState
-		inspectHostNetVPNCore, liveProcessCheckVPNCore = oldInspect, oldLive
+		inspectHostNetVPNCore, liveProcessCheckVPNCore, flushDNSCacheVPNCore = oldInspect, oldLive, oldFlush
 	}()
 	dnsHandoffStatePathVPNCore = filepath.Join(stateDir, "dns-handoff.json")
 	pacBackupPathVPNCore = filepath.Join(stateDir, "pac-proxy-backup.tsv")
 	legacyFailClosedStatePathVPNCore = filepath.Join(stateDir, "failclosed.json")
+	if err := os.WriteFile(dnsHandoffStatePathVPNCore, []byte(`{"services":{"Wi-Fi":{"restore_servers":[]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	liveProcessCheckVPNCore = func(string) bool { return false }
 	inspectHostNetVPNCore = func() hostNetSnapshot {
-		return hostNetSnapshot{valid: true, dirtyDNS: map[string][]string{"Wi-Fi": {"1.1.1.1"}}, dirtyPAC: map[string]string{}}
+		return hostNetSnapshot{
+			valid:    true,
+			dirtyDNS: map[string][]string{"Wi-Fi": {"1.1.1.1"}, "Ethernet": {"1.1.1.1"}},
+			dirtyPAC: map[string]string{},
+		}
+	}
+	flushDNSCacheVPNCore = func() {
+		_, _ = runTypedCommand("/usr/bin/dscacheutil", []string{"-flushcache"}, "")
+		_, _ = runTypedCommand("/usr/bin/killall", []string{"-HUP", "mDNSResponder"}, "")
 	}
 	var commands [][]string
 	execCommandContextVPNCore = func(ctx context.Context, name string, args ...string) *exec.Cmd {
@@ -316,7 +327,7 @@ func TestPrimitiveDNSAndRouteRoundTrip(t *testing.T) {
 		return exec.CommandContext(ctx, "/usr/bin/true")
 	}
 	networkServiceOrderVPNCore = func() ([]byte, error) { return []byte("(1) Wi-Fi\n"), nil }
-	resolverDirVPNCore = t.TempDir()
+	resolverDirVPNCore = resolvedTempDir(t)
 	marked := filepath.Join(resolverDirVPNCore, "owned")
 	if err := os.WriteFile(marked, []byte("# Added by openconnect-tun DNS shim\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -650,7 +661,7 @@ func TestPrimitiveClientsRoundTrip(t *testing.T) {
 		runNetRouteVPNCore, resolverDirVPNCore, inspectHostNetVPNCore, liveProcessCheckVPNCore, legacyFailClosedStatePathVPNCore = oldRoute, oldResolver, oldInspect, oldLive, oldFC
 	})
 	runNetRouteVPNCore = func([]string) ([]byte, error) { return nil, nil }
-	resolverDirVPNCore = t.TempDir()
+	resolverDirVPNCore = resolvedTempDir(t)
 	legacyFailClosedStatePathVPNCore = filepath.Join(resolvedTempDir(t), "failclosed.json")
 	liveProcessCheckVPNCore = func(string) bool { return false }
 	inspectHostNetVPNCore = func() hostNetSnapshot { return hostNetSnapshot{valid: true} }

@@ -95,13 +95,16 @@ func (r *childRegistry) loadPersisted() {
 	}
 	raw, err := readStateFileStrict(path, 0o077)
 	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(os.Stderr, "vpn core: load persisted children: %v\n", err)
+		if !errors.Is(err, os.ErrNotExist) && r.onEvent != nil {
+			r.onEvent("children_load_failed", "", 0, 0, classifyAuditErrCode(err))
 		}
 		return
 	}
 	var list []persistedChild
 	if err := json.Unmarshal(raw, &list); err != nil {
+		if r.onEvent != nil {
+			r.onEvent("children_load_failed", "", 0, 0, "state_error")
+		}
 		_ = removeStateFile(path)
 		return
 	}
@@ -117,11 +120,18 @@ func (r *childRegistry) loadPersisted() {
 			continue
 		}
 		r.mu.Lock()
-		r.children[e.Handle] = childRecord{slot: e.Slot, startedAt: e.StartedAt, kind: e.Kind, pid: e.PID, pgid: e.PGID, setPGID: e.SetPGID, comm: e.Comm, startTime: e.StartTime, adopted: true}
+		r.nextID++
+		id := r.nextID
+		r.children[e.Handle] = childRecord{id: id, slot: e.Slot, startedAt: e.StartedAt, kind: e.Kind, pid: e.PID, pgid: e.PGID, setPGID: e.SetPGID, comm: e.Comm, startTime: e.StartTime, adopted: true}
+		if r.onEvent != nil {
+			r.onEvent("proc_adopted", e.Kind, id, e.PID, "")
+		}
 		r.mu.Unlock()
 		handle := e.Handle
-		if err := watchProcessExitVPNCore(e.PID, func() { r.remove(handle) }); err != nil {
-			r.remove(handle)
+		if err := watchProcessExitWithErrVPNCore(e.PID, func() { r.remove(handle) }, func(error) {
+			r.removeWithEvent(handle, "proc_observe_failed", "watch_failed")
+		}); err != nil {
+			r.removeWithEvent(handle, "proc_observe_failed", "watch_failed")
 			pruned = true
 		}
 	}
@@ -132,12 +142,32 @@ func (r *childRegistry) loadPersisted() {
 	}
 }
 
+func isAdoptedProcessExited(pid int, err error) bool {
+	if errors.Is(err, syscall.ESRCH) {
+		return true
+	}
+	if errors.Is(err, syscall.EIO) {
+		if serr := signalPIDVPNCore(pid, 0); errors.Is(serr, syscall.ESRCH) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *childRegistry) verifyAdoptedLocked(handle string, child childRecord) bool {
-	if comm, started, err := processIdentityVPNCore(child.pid); err == nil && processidentity.Matches(comm, started, child.comm, child.startTime, "") {
+	comm, started, err := processIdentityVPNCore(child.pid)
+	if err == nil && processidentity.Matches(comm, started, child.comm, child.startTime, "") {
 		return true
 	}
 	delete(r.children, handle)
 	r.persistLocked()
+	if r.onEvent != nil {
+		if err == nil || isAdoptedProcessExited(child.pid, err) {
+			r.onEvent("proc_exited", child.kind, child.id, child.pid, "")
+		} else {
+			r.onEvent("proc_observe_failed", child.kind, child.id, child.pid, "identity_error")
+		}
+	}
 	return false
 }
 

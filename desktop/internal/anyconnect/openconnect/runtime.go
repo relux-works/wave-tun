@@ -1001,21 +1001,24 @@ diag_probes_enabled="${OPENCONNECT_TUN_DIAG_PROBES:-0}"
 
 backup_search_resolver() {
   [ "$manage_search_resolver" = "1" ] || return 0
-  [ -f /etc/resolver/search.tailscale ] || return 0
-  [ -f "$search_backup" ] || cp /etc/resolver/search.tailscale "$search_backup"
+  [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ] || return 0
+  [ ! -L /private/etc/resolver/search.tailscale ] && [ -f /private/etc/resolver/search.tailscale ] || return 0
+  [ -f "$search_backup" ] || cp /private/etc/resolver/search.tailscale "$search_backup"
 }
 
 restore_search_resolver() {
   [ "$manage_search_resolver" = "1" ] || return 0
   [ -f "$search_backup" ] || return 0
-  mkdir -p /etc/resolver || return 0
-  cp "$search_backup" /etc/resolver/search.tailscale
+  [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ] || return 0
+  [ ! -L /private/etc/resolver/search.tailscale ] || return 0
+  cp "$search_backup" /private/etc/resolver/search.tailscale
   printf 'vpnc_wrapper_dns_shim: restored search.tailscale\n' >> "$log_file" 2>&1
 }
 
 sanitize_search_resolver() {
   [ "$manage_search_resolver" = "1" ] || return 0
-  [ -f /etc/resolver/search.tailscale ] || return 0
+  [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ] || return 0
+  [ ! -L /private/etc/resolver/search.tailscale ] && [ -f /private/etc/resolver/search.tailscale ] || return 0
   [ -n "$search_cleanup_domains" ] || return 0
   cleanup_compact=$(printf '%%s\n' "$search_cleanup_domains" | tr '\n' ' ')
   bypass_compact=$(printf '%%s\n' "$bypass_domains" | tr '\n' ' ')
@@ -1061,9 +1064,13 @@ sanitize_search_resolver() {
         printf '%%s\n' "$line"
         ;;
     esac
-  done < /etc/resolver/search.tailscale > "$tmp_path"; then
-    mv "$tmp_path" /etc/resolver/search.tailscale
-    printf 'vpnc_wrapper_dns_shim: sanitized search.tailscale\n' >> "$log_file" 2>&1
+  done < /private/etc/resolver/search.tailscale > "$tmp_path"; then
+    if [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ] && [ ! -L /private/etc/resolver/search.tailscale ]; then
+      mv "$tmp_path" /private/etc/resolver/search.tailscale
+      printf 'vpnc_wrapper_dns_shim: sanitized search.tailscale\n' >> "$log_file" 2>&1
+    else
+      rm -f "$tmp_path"
+    fi
   else
     rm -f "$tmp_path"
   fi
@@ -1473,22 +1480,60 @@ launch_probe_host_route_warmup() {
   fi
 }
 
+ensure_private_resolver_dir() {
+  if [ -L /private/etc/resolver ]; then
+    return 1
+  fi
+  if [ ! -e /private/etc/resolver ]; then
+    mkdir -p /private/etc/resolver || return 1
+  fi
+  [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ]
+}
+
+resolver_owned_or_absent() {
+  target=$1
+  if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+    return 0
+  fi
+  [ ! -L "$target" ] && [ -f "$target" ] || return 1
+  head -n 1 "$target" 2>/dev/null | grep -Eq '^# Added by openconnect-tun (DNS shim($| \([[:print:]]+\)$)|public bypass$)'
+}
+
 apply_dns_shim() {
   [ "$use_scutil_state" = "1" ] && return 0
   [ -n "$shim_label" ] || return 0
-  mkdir -p /etc/resolver || return 0
+  ensure_private_resolver_dir || return 0
   backup_search_resolver
-  printf 'vpnc_wrapper_dns_shim: apply %%s\n' "$shim_label" >> "$log_file" 2>&1
+  conflict_flag=$(mktemp "/tmp/openconnect-tun-conflict.XXXXXX") || return 0
   printf '%%s\n' "$shim_domains" | while IFS= read -r domain; do
     [ -n "$domain" ] || continue
-    resolver_path="/etc/resolver/$domain"
+    case "$domain" in
+      */*|..|.) continue ;;
+    esac
+    resolver_path="/private/etc/resolver/$domain"
+    if ! resolver_owned_or_absent "$resolver_path"; then
+      printf 'vpnc_wrapper_resolver_skip_foreign: %%s\n' "$domain" >> "$log_file" 2>&1
+      printf '1\n' > "$conflict_flag"
+      continue
+    fi
     tmp_path=$(mktemp "/tmp/openconnect-tun-resolver.XXXXXX") || exit 1
     {
       printf '# Added by openconnect-tun DNS shim (%%s)\n' "$shim_label"
       printf 'nameserver %%s\n' $shim_nameservers
     } > "$tmp_path"
-    mv "$tmp_path" "$resolver_path"
+    if [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ] && resolver_owned_or_absent "$resolver_path"; then
+      mv "$tmp_path" "$resolver_path"
+    else
+      rm -f "$tmp_path"
+      printf '1\n' > "$conflict_flag"
+    fi
   done
+  if [ -s "$conflict_flag" ]; then
+    printf 'vpnc_wrapper_dns_shim_conflict: %%s\n' "$shim_label" >> "$log_file" 2>&1
+  else
+    printf 'vpnc_wrapper_dns_shim: apply %%s\n' "$shim_label" >> "$log_file" 2>&1
+  fi
+  rm -f "$conflict_flag"
   restore_search_resolver
   sanitize_search_resolver
 }
@@ -1497,17 +1542,28 @@ apply_public_bypass_shim() {
   [ -n "$bypass_domains" ] || return 0
   public_nameservers=$(load_public_nameservers)
   [ -n "$public_nameservers" ] || return 0
-  mkdir -p /etc/resolver || return 0
+  ensure_private_resolver_dir || return 0
   printf 'vpnc_wrapper_public_bypass: apply\n' >> "$log_file" 2>&1
   printf '%%s\n' "$bypass_domains" | while IFS= read -r domain; do
     [ -n "$domain" ] || continue
-    resolver_path="/etc/resolver/$domain"
+    case "$domain" in
+      */*|..|.) continue ;;
+    esac
+    resolver_path="/private/etc/resolver/$domain"
+    if ! resolver_owned_or_absent "$resolver_path"; then
+      printf 'vpnc_wrapper_resolver_skip_foreign: %%s\n' "$domain" >> "$log_file" 2>&1
+      continue
+    fi
     tmp_path=$(mktemp "/tmp/openconnect-tun-public-resolver.XXXXXX") || exit 1
     {
       printf '# Added by openconnect-tun public bypass\n'
       printf 'nameserver %%s\n' $public_nameservers
     } > "$tmp_path"
-    mv "$tmp_path" "$resolver_path"
+    if [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ] && resolver_owned_or_absent "$resolver_path"; then
+      mv "$tmp_path" "$resolver_path"
+    else
+      rm -f "$tmp_path"
+    fi
   done
 }
 
@@ -1574,27 +1630,29 @@ remove_dns_shim() {
   [ -n "$shim_label" ] || return 0
   backup_search_resolver
   printf 'vpnc_wrapper_dns_shim: remove %%s\n' "$shim_label" >> "$log_file" 2>&1
-  printf '%%s\n' "$shim_domains" | while IFS= read -r domain; do
-    [ -n "$domain" ] || continue
-    resolver_path="/etc/resolver/$domain"
-    [ -f "$resolver_path" ] || continue
-    if head -n 1 "$resolver_path" 2>/dev/null | grep -Fq '# Added by openconnect-tun DNS shim'; then
-      rm -f "$resolver_path"
-    fi
-  done
+  if [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ]; then
+    printf '%%s\n' "$shim_domains" | while IFS= read -r domain; do
+      [ -n "$domain" ] || continue
+      resolver_path="/private/etc/resolver/$domain"
+      [ ! -L "$resolver_path" ] && [ -f "$resolver_path" ] || continue
+      if head -n 1 "$resolver_path" 2>/dev/null | grep -Eq '^# Added by openconnect-tun DNS shim($| \([[:print:]]+\)$)'; then
+        rm -f "$resolver_path"
+      fi
+    done
+  fi
   restore_search_resolver
   sanitize_search_resolver
 }
 
 remove_public_bypass_shim() {
   [ -n "$bypass_domains" ] || return 0
-  mkdir -p /etc/resolver || return 0
+  [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ] || return 0
   printf 'vpnc_wrapper_public_bypass: remove\n' >> "$log_file" 2>&1
   printf '%%s\n' "$bypass_domains" | while IFS= read -r domain; do
     [ -n "$domain" ] || continue
-    resolver_path="/etc/resolver/$domain"
-    [ -f "$resolver_path" ] || continue
-    if head -n 1 "$resolver_path" 2>/dev/null | grep -Fq '# Added by openconnect-tun public bypass'; then
+    resolver_path="/private/etc/resolver/$domain"
+    [ ! -L "$resolver_path" ] && [ -f "$resolver_path" ] || continue
+    if head -n 1 "$resolver_path" 2>/dev/null | grep -Eq '^# Added by openconnect-tun public bypass$'; then
       rm -f "$resolver_path"
     fi
   done
@@ -1603,12 +1661,17 @@ remove_public_bypass_shim() {
 clear_split_include_resolvers() {
   [ "$use_scutil_state" = "1" ] || return 0
   [ -n "$shim_domains" ] || return 0
-  mkdir -p /etc/resolver || return 0
   printf 'vpnc_wrapper_dns_shim: clear split-include resolvers\n' >> "$log_file" 2>&1
-  printf '%%s\n' "$shim_domains" | while IFS= read -r domain; do
-    [ -n "$domain" ] || continue
-    rm -f "/etc/resolver/$domain"
-  done
+  if [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ]; then
+    printf '%%s\n' "$shim_domains" | while IFS= read -r domain; do
+      [ -n "$domain" ] || continue
+      resolver_path="/private/etc/resolver/$domain"
+      [ ! -L "$resolver_path" ] && [ -f "$resolver_path" ] || continue
+      if head -n 1 "$resolver_path" 2>/dev/null | grep -Eq '^# Added by openconnect-tun (DNS shim($| \([[:print:]]+\)$)|public bypass$)'; then
+        rm -f "$resolver_path"
+      fi
+    done
+  fi
   sanitize_search_resolver
 }
 
@@ -1631,15 +1694,15 @@ EOF
     /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 2 netstat -rn -f inet 2>&1 || true
     printf 'vpnc_wrapper_routes_end\n'
     printf 'vpnc_wrapper_resolver_begin\n'
-    if [ -d /etc/resolver ]; then
-      ls -la /etc/resolver 2>&1 || true
-      for f in /etc/resolver/*; do
-        [ -f "$f" ] || continue
+    if [ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ]; then
+      ls -la /private/etc/resolver 2>&1 || true
+      for f in /private/etc/resolver/*; do
+        [ ! -L "$f" ] && [ -f "$f" ] || continue
         printf -- '--- %%s\n' "$f"
         sed -n '1,120p' "$f" 2>&1 || true
       done
     else
-      echo "/etc/resolver missing"
+      echo "/private/etc/resolver missing_or_unsafe"
     fi
     printf 'vpnc_wrapper_resolver_end\n'
   } >> "$log_file" 2>&1

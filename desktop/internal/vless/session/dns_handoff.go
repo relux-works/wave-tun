@@ -115,6 +115,17 @@ func FlushWebKitNetworking(logPath string, maxLines int) {
 		return
 	}
 	flushMacOSDNSCacheSession()
+	RestartWebKitNetworking(logPath, maxLines)
+}
+
+// RestartWebKitNetworking restarts the user-scoped com.apple.WebKit.Networking
+// XPC service on Darwin so Safari drops stale pre-stop resolver sockets without
+// closing tabs. Opt-in via dns.flush_webkit_networking and intended for the
+// final post-convergence idle stop boundary.
+func RestartWebKitNetworking(logPath string, maxLines int) {
+	if runtime.GOOS != "darwin" {
+		return
+	}
 	restartWebKitNetworkingSession()
 	if strings.TrimSpace(logPath) != "" {
 		appendSessionLogPath(logPath, maxLines, logLevelInfo, "webkit_networking_flush_ok\n")
@@ -212,7 +223,7 @@ func restoreSystemDNSHandoff(current CurrentSession) error {
 	case strings.TrimSpace(current.DNSHandoffService) != "":
 		appendSessionLog(current, logLevelInfo, "dns_handoff_restore_begin method=%s service=%s restore=%s\n", dnsHandoffModeFallback, current.DNSHandoffService, formatRestoreServers(current.DNSHandoffRestoreServers, current.DNSHandoffRestoreAuto))
 		servers := append([]string(nil), current.DNSHandoffRestoreServers...)
-		if current.DNSHandoffRestoreAuto || (len(servers) == 1 && servers[0] == "8.8.4.4") {
+		if current.DNSHandoffRestoreAuto {
 			servers = nil
 		}
 		if err := setDNSServersPrivilegedSession(current.LaunchMode, current.LogPath, current.LogMaxLines, current.DNSHandoffService, servers); err != nil {

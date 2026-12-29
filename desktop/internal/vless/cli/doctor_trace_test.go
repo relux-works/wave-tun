@@ -486,3 +486,88 @@ func TestCollectCoexistenceWithIO(t *testing.T) {
 		t.Fatalf("expected unavailable on non-darwin: %+v", nonDarwin)
 	}
 }
+
+func TestDoctorChecksEffectiveProxyDNSTransport(t *testing.T) {
+	t.Run("DoT profile emits warn without breaking healthy", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.json")
+		cfg := config.Default()
+		cfg.Engine = &config.EngineConfig{Type: config.EngineXray}
+		cfg.DNS.ProxyResolver = config.ProxyDNSConfig{Type: "tls", Address: "8.8.4.4", Port: 853, TLSServerName: "dns.google"}
+		if _, err := config.SaveConfig(cfgPath, cfg); err != nil {
+			t.Fatal(err)
+		}
+		real := newDiagnosticsDeps(cfgPath, time.Second)
+		report := diag.Doctor(context.Background(), diag.Deps{
+			Configuration: real.Configuration,
+			VPNCore:       func(context.Context) diag.VPNCoreHealth { return diag.VPNCoreHealth{Reachable: true} },
+			Interfaces:    func(context.Context) ([]diag.TUNInterfaceInfo, error) { return nil, nil },
+			Sessions:      func(context.Context) ([]diag.SessionHealth, error) { return nil, nil },
+			ScutilDNS:     func(context.Context) (string, error) { return "resolver #1\n  nameserver[0] : 192.168.1.1\n", nil },
+		})
+		if !report.Healthy {
+			t.Fatalf("DoT warning should not fail doctor Healthy: %+v", report.Checks)
+		}
+		foundWarn := false
+		for _, chk := range report.Checks {
+			if chk.Name == "dns-proxy-transport" && chk.Status == "warn" && strings.Contains(chk.Detail, "DoT") {
+				foundWarn = true
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected dns-proxy-transport warn check, got %+v", report.Checks)
+		}
+	})
+
+	t.Run("DoH and default AWG emit ok without false warning", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.json")
+		cfg := config.Default()
+		cfg.Source = config.SourceConfig{}
+		cfg.Engine = nil
+		cfg.Current = &config.CurrentConfig{Server: "egress", Profile: "us"}
+		cfg.Servers = map[string]config.ServerConfig{
+			"egress": {
+				Engine: &config.EngineConfig{Type: config.EngineXray},
+				Source: config.SourceConfig{Auth: &config.SourceAuthConfig{Mode: "keychain", Service: "wave-tun", Record: "egress"}},
+				DNS: &config.DNSConfig{
+					CacheCapacity: 4096,
+					ProxyResolver: config.ProxyDNSConfig{Type: "https", Address: "8.8.4.4", Port: 443, TLSServerName: "dns.google", Path: "/dns-query"},
+				},
+				Profiles: map[string]config.ProfileConfig{
+					"us": {Selector: "US"},
+				},
+			},
+			"awg": {
+				Engine: &config.EngineConfig{Type: config.EngineAWG},
+				Source: config.SourceConfig{Auth: &config.SourceAuthConfig{Mode: "keychain", Service: "wave-tun", Record: "awg"}},
+				Profiles: map[string]config.ProfileConfig{
+					"default": {Selector: "default"},
+				},
+			},
+		}
+		if _, err := config.SaveConfig(cfgPath, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.Load(cfgPath); err != nil {
+			t.Fatalf("config.Load() error = %v", err)
+		}
+		real := newDiagnosticsDeps(cfgPath, time.Second)
+		report := diag.Doctor(context.Background(), diag.Deps{
+			Configuration: real.Configuration,
+			VPNCore:       func(context.Context) diag.VPNCoreHealth { return diag.VPNCoreHealth{Reachable: true} },
+			Interfaces:    func(context.Context) ([]diag.TUNInterfaceInfo, error) { return nil, nil },
+			Sessions:      func(context.Context) ([]diag.SessionHealth, error) { return nil, nil },
+			ScutilDNS:     func(context.Context) (string, error) { return "resolver #1\n  nameserver[0] : 192.168.1.1\n", nil },
+		})
+		foundOK := false
+		for _, chk := range report.Checks {
+			if chk.Name == "dns-proxy-transport" && chk.Status == "ok" {
+				foundOK = true
+			}
+		}
+		if !foundOK {
+			t.Fatalf("expected dns-proxy-transport ok check for DoH+AWG, got %+v", report.Checks)
+		}
+	})
+}

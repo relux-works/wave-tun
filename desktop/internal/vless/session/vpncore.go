@@ -68,5 +68,33 @@ func killHelperSession(current CurrentSession) error {
 	if err := vpnCoreSignalSession(current.Handle, "-KILL"); err != nil {
 		return fmt.Errorf("vpn core signal: %w", err)
 	}
-	return nil
+	checkAlive := func() (bool, error) {
+		if current.ProcessComm != "" && !current.ProcessStart.IsZero() {
+			alive, _, err := SessionAlive(current)
+			return alive, err
+		}
+		if current.PID <= 0 {
+			return false, nil
+		}
+		return processAliveSession(current.PID)
+	}
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		alive, err := checkAlive()
+		if err != nil {
+			return err
+		}
+		if !alive {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	alive, err := checkAlive()
+	if err != nil {
+		return err
+	}
+	if !alive {
+		return nil
+	}
+	return fmt.Errorf("timeout waiting for sing-box pid %d to exit after SIGKILL", current.PID)
 }

@@ -1,13 +1,33 @@
 package singbox
 
 import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
@@ -339,4 +359,598 @@ func TestRenderDeclarativeDirectDNSProxyDNSTUNAndProcesses(t *testing.T) {
 			}
 		}
 	}
+}
+
+func findSingBoxBinaryForBehaviorTest() (string, error) {
+	if p, err := exec.LookPath("sing-box"); err == nil {
+		return p, nil
+	}
+	for _, candidate := range []string{
+		"/opt/homebrew/bin/sing-box",
+		"/usr/local/bin/sing-box",
+		"/Library/PrivilegedHelperTools/works.relux.vpn-core/bin/sing-box",
+	} {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("sing-box binary not found on PATH or standard install locations")
+}
+
+func generateTestDoHCert(t *testing.T, dnsName, ipLiteral string) (caPEM []byte, leaf tls.Certificate) {
+	t.Helper()
+	now := time.Now().Add(-time.Hour)
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "wave-tun-test-ca"},
+		NotBefore:             now,
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTpl, caTpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: dnsName},
+		NotBefore:    now,
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{dnsName},
+		IPAddresses:  []net.IP{net.ParseIP(ipLiteral)},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})
+	cert, err := tls.X509KeyPair(leafPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return caPEM, cert
+}
+
+func encodeDNSQueryA(id uint16, name string) []byte {
+	var buf bytes.Buffer
+	hdr := make([]byte, 12)
+	binary.BigEndian.PutUint16(hdr[0:2], id)
+	hdr[2] = 0x01 // RD=1
+	binary.BigEndian.PutUint16(hdr[4:6], 1)
+	buf.Write(hdr)
+	for _, label := range strings.Split(strings.TrimSuffix(name, "."), ".") {
+		buf.WriteByte(byte(len(label)))
+		buf.WriteString(label)
+	}
+	buf.WriteByte(0)
+	buf.Write([]byte{0x00, 0x01, 0x00, 0x01}) // QTYPE=A, QCLASS=IN
+	return buf.Bytes()
+}
+
+func buildDNSWireResponse(req []byte, ip [4]byte) ([]byte, error) {
+	if len(req) < 12 {
+		return nil, errors.New("short dns query")
+	}
+	pos := 12
+	for pos < len(req) {
+		l := int(req[pos])
+		pos++
+		if l == 0 {
+			break
+		}
+		if pos+l > len(req) {
+			return nil, errors.New("truncated dns qname")
+		}
+		pos += l
+	}
+	if pos+4 > len(req) {
+		return nil, errors.New("truncated dns question")
+	}
+	qtype := binary.BigEndian.Uint16(req[pos : pos+2])
+	qclass := binary.BigEndian.Uint16(req[pos+2 : pos+4])
+	qEnd := pos + 4
+
+	var resp bytes.Buffer
+	hdr := make([]byte, 12)
+	copy(hdr[0:2], req[0:2])
+	hdr[2] = 0x80 | (req[2] & 0x01) // QR=1, preserve RD
+	hdr[3] = 0x80                   // RA=1, NOERROR
+	binary.BigEndian.PutUint16(hdr[4:6], 1)
+	if qtype == 1 && qclass == 1 {
+		binary.BigEndian.PutUint16(hdr[6:8], 1)
+	}
+	resp.Write(hdr)
+	resp.Write(req[12:qEnd])
+	if qtype == 1 && qclass == 1 {
+		resp.Write([]byte{
+			0xc0, 0x0c, // pointer to QNAME at offset 12
+			0x00, 0x01, // TYPE A
+			0x00, 0x01, // CLASS IN
+			0x00, 0x00, 0x00, 0x3c, // TTL 60
+			0x00, 0x04, // RDLENGTH 4
+			ip[0], ip[1], ip[2], ip[3],
+		})
+	}
+	return resp.Bytes(), nil
+}
+
+func sendLoopbackDNSQuery(addr string, id uint16, name string, timeout time.Duration) error {
+	conn, err := net.DialTimeout("udp4", addr, timeout)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	req := encodeDNSQueryA(id, name)
+	if _, err := conn.Write(req); err != nil {
+		return err
+	}
+	buf := make([]byte, 512)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return err
+	}
+	if n < 12 || binary.BigEndian.Uint16(buf[0:2]) != id {
+		return fmt.Errorf("unexpected DNS reply length=%d id=%d want=%d", n, binary.BigEndian.Uint16(buf[0:2]), id)
+	}
+	if rcode := buf[3] & 0x0f; rcode != 0 {
+		return fmt.Errorf("unexpected DNS rcode=%d for %s", rcode, name)
+	}
+	if ancount := binary.BigEndian.Uint16(buf[6:8]); ancount < 1 {
+		return fmt.Errorf("expected at least 1 A answer for %s, got 0", name)
+	}
+	return nil
+}
+
+func TestSingBoxLoopbackDoHHTTP2MultiplexingAndStallRecovery(t *testing.T) {
+	sbBin, err := findSingBoxBinaryForBehaviorTest()
+	if err != nil {
+		if os.Getenv("WAVE_TUN_REQUIRE_SINGBOX_BEHAVIOR") == "1" {
+			t.Fatalf("WAVE_TUN_REQUIRE_SINGBOX_BEHAVIOR=1 set but %v", err)
+		}
+		t.Skipf("skipping real sing-box loopback DoH behavioral test: %v", err)
+	}
+
+	const (
+		dohIP   = "192.0.2.53"
+		dohHost = "doh.example.test"
+		dohPort = 443
+	)
+	caPEM, leafCert := generateTestDoHCert(t, dohHost, dohIP)
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start local loopback TLS HTTP/2 DoH server tracking per-connection overlapping streams.
+	type connIDKey struct{}
+	var (
+		nextConnID         atomic.Uint64
+		connMu             sync.Mutex
+		inflightByConn     = map[uint64]int{}
+		maxInflightPerConn atomic.Int64
+		nonH2Seen          atomic.Int64
+		totalDoHReqs       atomic.Int64
+		handlerDelayMs     atomic.Int64
+	)
+	handlerDelayMs.Store(45)
+
+	dohLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dohLn.Close()
+
+	dohServer := &http.Server{
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{leafCert},
+			NextProtos:   []string{"h2"},
+		},
+		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
+			return context.WithValue(ctx, connIDKey{}, nextConnID.Add(1))
+		},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/dns-query" {
+				http.NotFound(w, r)
+				return
+			}
+			if r.ProtoMajor != 2 || r.TLS == nil || r.TLS.NegotiatedProtocol != "h2" {
+				nonH2Seen.Add(1)
+			}
+			cid, _ := r.Context().Value(connIDKey{}).(uint64)
+			connMu.Lock()
+			inflightByConn[cid]++
+			cur := int64(inflightByConn[cid])
+			connMu.Unlock()
+			for {
+				prev := maxInflightPerConn.Load()
+				if cur <= prev || maxInflightPerConn.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer func() {
+				connMu.Lock()
+				inflightByConn[cid]--
+				connMu.Unlock()
+			}()
+
+			var reqWire []byte
+			var readErr error
+			switch r.Method {
+			case http.MethodPost:
+				reqWire, readErr = io.ReadAll(io.LimitReader(r.Body, 4096))
+			case http.MethodGet:
+				reqWire, readErr = base64.RawURLEncoding.DecodeString(r.URL.Query().Get("dns"))
+			default:
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			if readErr != nil {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			if d := handlerDelayMs.Load(); d > 0 {
+				time.Sleep(time.Duration(d) * time.Millisecond)
+			}
+			idx := byte(totalDoHReqs.Add(1)%250) + 1
+			respWire, rerr := buildDNSWireResponse(reqWire, [4]byte{198, 51, 100, idx})
+			if rerr != nil {
+				http.Error(w, "bad dns", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/dns-message")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(respWire)
+		}),
+	}
+	go func() { _ = dohServer.ServeTLS(dohLn, "", "") }()
+	defer dohServer.Close()
+
+	// Start fake SOCKS5 proxy strictly allowing ONLY 192.0.2.53:443 -> local dohLn.
+	socksLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socksLn.Close()
+
+	var (
+		socksDials  atomic.Int64
+		badTarget   atomic.Int64
+		activeMu    sync.Mutex
+		activeConns = map[net.Conn]struct{}{}
+		socksStopCh = make(chan struct{})
+	)
+	trackConn := func(c net.Conn) {
+		activeMu.Lock()
+		activeConns[c] = struct{}{}
+		activeMu.Unlock()
+	}
+	untrackConn := func(c net.Conn) {
+		activeMu.Lock()
+		delete(activeConns, c)
+		activeMu.Unlock()
+	}
+	dropAllSocksConns := func() {
+		activeMu.Lock()
+		for c := range activeConns {
+			_ = c.Close()
+			delete(activeConns, c)
+		}
+		activeMu.Unlock()
+	}
+	go func() {
+		for {
+			clientConn, aerr := socksLn.Accept()
+			if aerr != nil {
+				select {
+				case <-socksStopCh:
+					return
+				default:
+					return
+				}
+			}
+			go func(c net.Conn) {
+				trackConn(c)
+				defer func() {
+					untrackConn(c)
+					_ = c.Close()
+				}()
+				hdr := make([]byte, 2)
+				if _, err := io.ReadFull(c, hdr); err != nil || hdr[0] != 0x05 {
+					return
+				}
+				methods := make([]byte, int(hdr[1]))
+				if _, err := io.ReadFull(c, methods); err != nil {
+					return
+				}
+				if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
+					return
+				}
+				req := make([]byte, 4)
+				if _, err := io.ReadFull(c, req); err != nil || req[0] != 0x05 || req[1] != 0x01 || req[3] != 0x01 {
+					badTarget.Add(1)
+					return
+				}
+				addrPort := make([]byte, 6)
+				if _, err := io.ReadFull(c, addrPort); err != nil {
+					return
+				}
+				dstIP := net.IP(addrPort[:4]).String()
+				dstPort := int(binary.BigEndian.Uint16(addrPort[4:6]))
+				if dstIP != dohIP || dstPort != dohPort {
+					badTarget.Add(1)
+					_, _ = c.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+					return
+				}
+				socksDials.Add(1)
+				up, derr := net.DialTimeout("tcp4", dohLn.Addr().String(), 2*time.Second)
+				if derr != nil {
+					_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+					return
+				}
+				trackConn(up)
+				defer func() {
+					untrackConn(up)
+					_ = up.Close()
+				}()
+				if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0}); err != nil {
+					return
+				}
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(up, c)
+					_ = up.Close()
+				}()
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(c, up)
+					_ = c.Close()
+				}()
+				wg.Wait()
+			}(clientConn)
+		}
+	}()
+	defer func() {
+		close(socksStopCh)
+		_ = socksLn.Close()
+		dropAllSocksConns()
+	}()
+
+	// Render a production Xray frontend config with RFC 5737 DoH proxy_resolver and validate it.
+	socksPort := socksLn.Addr().(*net.TCPAddr).Port
+	cfg := config.Default()
+	cfg.Engine = &config.EngineConfig{
+		Type: config.EngineXray,
+		Xray: &config.XrayEngineConfig{
+			SocksListen: "127.0.0.1",
+			SocksPort:   socksPort,
+		},
+	}
+	cfg.DNS.CacheCapacity = 4096
+	cfg.DNS.ProxyResolver = config.ProxyDNSConfig{
+		Type:          "https",
+		Address:       dohIP,
+		Port:          dohPort,
+		TLSServerName: dohHost,
+		Path:          "/dns-query",
+	}
+	profile := model.Profile{
+		ID:       "doh-behavior",
+		Name:     "DoH Behavior",
+		Protocol: "vless",
+		UUID:     "00000000-0000-0000-0000-000000000002",
+		Host:     "203.0.113.77",
+		Port:     443,
+		Network:  "tcp",
+		Security: "tls",
+	}
+	rendered, err := RenderXrayFrontendWithOptions(cfg, profile, RenderOptions{})
+	if err != nil {
+		t.Fatalf("RenderXrayFrontendWithOptions() error: %v", err)
+	}
+	if err := vpncore.ValidateSingBoxConfig(rendered); err != nil {
+		t.Fatalf("ValidateSingBoxConfig() error: %v", err)
+	}
+	if err := ValidateDirectDNSContract(rendered, cfg.DirectResolver()); err != nil {
+		t.Fatalf("ValidateDirectDNSContract() error: %v", err)
+	}
+
+	// Extract rendered dns + outbounds into a rootless loopback UDP harness with test CA.
+	var root map[string]any
+	if err := json.Unmarshal(rendered, &root); err != nil {
+		t.Fatal(err)
+	}
+	dnsObj := root["dns"].(map[string]any)
+	for _, raw := range dnsObj["servers"].([]any) {
+		srv := raw.(map[string]any)
+		if srv["tag"] == "dns-proxy" {
+			tlsObj := srv["tls"].(map[string]any)
+			tlsObj["certificate_path"] = caPath
+		}
+	}
+
+	udpProbe, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpPort := udpProbe.LocalAddr().(*net.UDPAddr).Port
+	_ = udpProbe.Close()
+
+	routeObj := map[string]any{
+		"rules": []any{
+			map[string]any{"inbound": []any{"dns-in"}, "action": "hijack-dns"},
+		},
+		"final":                   "direct",
+		"default_domain_resolver": map[string]any{"server": "dns-direct"},
+	}
+	if origRoute, ok := root["route"].(map[string]any); ok {
+		if rs, hasRS := origRoute["rule_set"]; hasRS {
+			routeObj["rule_set"] = rs
+		}
+	}
+	harness := map[string]any{
+		"log": map[string]any{"level": "warn"},
+		"dns": dnsObj,
+		"inbounds": []any{
+			map[string]any{
+				"type":             "direct",
+				"tag":              "dns-in",
+				"listen":           "127.0.0.1",
+				"listen_port":      udpPort,
+				"override_address": dohIP,
+				"override_port":    53,
+			},
+		},
+		"outbounds": root["outbounds"],
+		"route":     routeObj,
+	}
+	harnessBytes, err := json.MarshalIndent(harness, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	harnessPath := filepath.Join(dir, "singbox-doh-harness.json")
+	if err := os.WriteFile(harnessPath, harnessBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, sbBin, "run", "-c", harnessPath)
+	var sbOutMu sync.Mutex
+	var sbOutBuf bytes.Buffer
+	sbOutWriter := lockedWriter{mu: &sbOutMu, buf: &sbOutBuf}
+	sbOutStr := func() string {
+		sbOutMu.Lock()
+		defer sbOutMu.Unlock()
+		return sbOutBuf.String()
+	}
+	cmd.Stdout = sbOutWriter
+	cmd.Stderr = sbOutWriter
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start sing-box: %v", err)
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	dnsAddr := fmt.Sprintf("127.0.0.1:%d", udpPort)
+	ready := false
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if err := sendLoopbackDNSQuery(dnsAddr, 1, "ready.burst.example.test", 250*time.Millisecond); err == nil {
+			ready = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("sing-box loopback DoH harness did not become ready; output:\n%s", sbOutStr())
+	}
+
+	// Phase 1: 40 concurrent distinct uncached queries -> single H2 connection multiplexing.
+	const burstN = 40
+	errCh := make(chan error, burstN)
+	var burstWG sync.WaitGroup
+	for i := 0; i < burstN; i++ {
+		burstWG.Add(1)
+		go func(idx int) {
+			defer burstWG.Done()
+			name := fmt.Sprintf("q%02d.burst.example.test", idx)
+			errCh <- sendLoopbackDNSQuery(dnsAddr, uint16(100+idx), name, 5*time.Second)
+		}(i)
+	}
+	burstWG.Wait()
+	close(errCh)
+	for qerr := range errCh {
+		if qerr != nil {
+			t.Fatalf("DoH burst query failed: %v\nsing-box output:\n%s", qerr, sbOutStr())
+		}
+	}
+	burstDials := socksDials.Load()
+	if badTarget.Load() != 0 {
+		t.Fatalf("unexpected non-RFC5737 SOCKS5 target attempts: %d", badTarget.Load())
+	}
+	if nonH2Seen.Load() != 0 {
+		t.Fatalf("expected strictly HTTP/2 (ALPN h2) on all DoH requests, saw %d non-h2", nonH2Seen.Load())
+	}
+	if peak := maxInflightPerConn.Load(); peak < 4 {
+		t.Fatalf("expected per-connection HTTP/2 stream multiplexing >= 4, got peak=%d (dials=%d)", peak, burstDials)
+	}
+	if burstDials > 2 {
+		t.Fatalf("expected DoH burst to multiplex over <= 2 TCP/TLS dials, got %d", burstDials)
+	}
+
+	// Phase 2: Abruptly drop active upstream SOCKS5 connections -> verify bounded recovery.
+	handlerDelayMs.Store(5)
+	dialsBeforeRecovery := socksDials.Load()
+	dropAllSocksConns()
+	time.Sleep(50 * time.Millisecond)
+
+	const recoverN = 10
+	recErrCh := make(chan error, recoverN)
+	var recWG sync.WaitGroup
+	for i := 0; i < recoverN; i++ {
+		recWG.Add(1)
+		go func(idx int) {
+			defer recWG.Done()
+			name := fmt.Sprintf("r%02d.recover.example.test", idx)
+			// Retry once if the first packet races the abrupt TCP RST.
+			err := sendLoopbackDNSQuery(dnsAddr, uint16(200+idx), name, 3*time.Second)
+			if err != nil {
+				err = sendLoopbackDNSQuery(dnsAddr, uint16(300+idx), name, 3*time.Second)
+			}
+			recErrCh <- err
+		}(i)
+	}
+	recWG.Wait()
+	close(recErrCh)
+	for qerr := range recErrCh {
+		if qerr != nil {
+			t.Fatalf("DoH post-stall recovery query failed: %v\nsing-box output:\n%s", qerr, sbOutStr())
+		}
+	}
+	recoveryDials := socksDials.Load() - dialsBeforeRecovery
+	if recoveryDials > 2 {
+		t.Fatalf("expected bounded post-stall recovery dials <= 2, got %d", recoveryDials)
+	}
+	t.Logf("loopback sing-box H2 DoH verified: burst=%d/%d alpn=h2 peak_streams_per_conn=%d burst_dials=%d recovery=%d/%d recovery_dials=%d",
+		burstN, burstN, maxInflightPerConn.Load(), burstDials, recoverN, recoverN, recoveryDials)
+}
+
+type lockedWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }

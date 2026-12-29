@@ -8,9 +8,23 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var watchProcessExitVPNCore = watchProcessExit
+var (
+	watchProcessExitVPNCore        = watchProcessExit
+	watchProcessExitWithErrVPNCore = watchProcessExitWithErr
+)
 
 func watchProcessExit(pid int, exited func()) error {
+	return watchProcessExitKqueue(pid, exited, nil)
+}
+
+func watchProcessExitWithErr(pid int, exited func(), onErr func(error)) error {
+	if fmt.Sprintf("%p", watchProcessExitVPNCore) != fmt.Sprintf("%p", watchProcessExit) {
+		return watchProcessExitVPNCore(pid, exited)
+	}
+	return watchProcessExitKqueue(pid, exited, onErr)
+}
+
+func watchProcessExitKqueue(pid int, exited func(), onErr func(error)) error {
 	kqueue, err := unix.Kqueue()
 	if err != nil {
 		return err
@@ -29,11 +43,20 @@ func watchProcessExit(pid int, exited func()) error {
 		defer unix.Close(kqueue)
 		events := make([]unix.Kevent_t, 1)
 		for {
-			if _, err := unix.Kevent(kqueue, nil, events, nil); err == unix.EINTR {
+			n, err := unix.Kevent(kqueue, nil, events, nil)
+			if err == unix.EINTR {
 				continue
 			}
-			exited()
-			return
+			if err != nil {
+				if onErr != nil {
+					onErr(err)
+				}
+				return
+			}
+			if n > 0 {
+				exited()
+				return
+			}
 		}
 	}()
 	return nil

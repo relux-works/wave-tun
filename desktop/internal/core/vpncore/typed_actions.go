@@ -32,7 +32,7 @@ var (
 	networkServiceOrderVPNCore = func() ([]byte, error) {
 		return runTypedCommand("/usr/sbin/networksetup", []string{"-listnetworkserviceorder"}, "")
 	}
-	resolverDirVPNCore = "/etc/resolver"
+	resolverDirVPNCore = "/private/etc/resolver"
 	lookupUserVPNCore  = user.LookupId
 	chownVPNCore       = os.Chown
 )
@@ -286,13 +286,19 @@ func (d *serviceDaemon) startManagedChildWithSlot(cmd *exec.Cmd, setPGID bool, r
 		cleanup()
 		return 0, "", err
 	}
-	if err := watchProcessExitVPNCore(pid, func() {
+	if err := watchProcessExitWithErrVPNCore(pid, func() {
 		d.children.removeBeforeReap(handle, func() {
 			_ = cmd.Wait()
 			cleanup()
 		})
+	}, func(error) {
+		d.children.removeWithEvent(handle, "proc_observe_failed", "watch_failed")
+		go func() {
+			_ = cmd.Wait()
+			cleanup()
+		}()
 	}); err != nil {
-		d.children.remove(handle)
+		d.children.removeWithEvent(handle, "proc_observe_failed", "watch_failed")
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		cleanup()
@@ -457,38 +463,72 @@ func (d *serviceDaemon) handleResolverCleanup() error {
 }
 
 func cleanupMarkedResolvers() error {
+	_, err := cleanupMarkedResolversCount()
+	return err
+}
+
+func cleanupMarkedResolversCount() (int, error) {
+	if err := checkResolverDir(resolverDirVPNCore); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
 	entries, err := os.ReadDir(resolverDirVPNCore)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return 0, nil
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
+	removed := 0
 	for _, entry := range entries {
 		path := filepath.Join(resolverDirVPNCore, entry.Name())
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() {
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			continue
 		}
 		file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 		if err != nil {
-			return err
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
+				continue
+			}
+			return removed, err
+		}
+		finfo, statErr := file.Stat()
+		if statErr != nil || !finfo.Mode().IsRegular() || !os.SameFile(info, finfo) {
+			_ = file.Close()
+			if statErr != nil {
+				return removed, statErr
+			}
+			continue
 		}
 		line, readErr := bufio.NewReader(io.LimitReader(file, 4096)).ReadString('\n')
 		closeErr := file.Close()
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return readErr
+			return removed, readErr
 		}
 		if closeErr != nil {
-			return closeErr
+			return removed, closeErr
 		}
 		if IsOpenConnectResolverMarker(line) {
-			if err := os.Remove(path); err != nil {
-				return err
+			afterInfo, afterErr := os.Lstat(path)
+			if errors.Is(afterErr, os.ErrNotExist) {
+				continue
 			}
+			if afterErr != nil {
+				return removed, afterErr
+			}
+			if afterInfo.Mode()&os.ModeSymlink != 0 || !afterInfo.Mode().IsRegular() || !os.SameFile(finfo, afterInfo) {
+				continue
+			}
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return removed, err
+			}
+			removed++
 		}
 	}
-	return nil
+	return removed, nil
 }
 
 func buildTCPDumpCommand(interfaceName string, filter []string, applePCAPNG bool, username, outputPath string) ([]string, error) {

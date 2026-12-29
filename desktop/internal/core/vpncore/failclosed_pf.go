@@ -132,9 +132,9 @@ func (d *serviceDaemon) rearmFailClosedAtBoot() {
 		}
 	} else if err != nil || !st.Enabled || len(entries) == 0 {
 		if err = d.clearFailClosed(); err != nil {
-			fmt.Fprintf(os.Stderr, "vpn core: boot fail_closed clear failed: %v\n", err)
+			d.emitAudit(daemonAuditRecord{Event: "boot_failclosed_clear_failed", OK: boolPtr(false), ErrCode: classifyAuditErrCode(err)})
 		}
 	} else if _, err = d.applyFailClosed(st.Interfaces, entries); err != nil {
-		fmt.Fprintf(os.Stderr, "vpn core: boot fail_closed re-arm failed: %v\n", err)
+		d.emitAudit(daemonAuditRecord{Event: "boot_failclosed_rearm_failed", OK: boolPtr(false), ErrCode: classifyAuditErrCode(err)})
 	}
 }

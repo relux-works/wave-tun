@@ -102,3 +102,78 @@ func writeState(path string, state ActiveStackState) error {
 	}
 	return os.Rename(f.Name(), path)
 }
+
+func removeState(path string) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// WithStateLock holds the active-stack flock for path while fn runs so
+// destructive cleanup and stack activation serialize on the same lock inode.
+func WithStateLock(ctx context.Context, path string, fn func() error) error {
+	if path == "" {
+		return fn()
+	}
+	unlock, err := lockState(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
+}
+
+// StateHasActiveOrUpdatedMembersLocked reports whether the persisted
+// active-stack state at path tracks any active member or was updated after
+// since while the caller ALREADY holds WithStateLock on path. Retained
+// inactive members written before since return false so idle host restoration
+// is not suppressed. Unreadable or malformed state fails closed.
+func StateHasActiveOrUpdatedMembersLocked(path string, since time.Time) (bool, error) {
+	if path == "" {
+		return false, nil
+	}
+	state, err := readState(path)
+	if err != nil {
+		return true, err
+	}
+	for _, m := range state.Members {
+		if m.Active {
+			return true, nil
+		}
+	}
+	return len(state.Members) > 0 && state.UpdatedAt.After(since), nil
+}
+
+// RemoveStateLocked validates and conditionally unlinks path while the caller
+// ALREADY holds WithStateLock on path. Malformed or unsupported-version state
+// files fail closed and are not removed.
+func RemoveStateLocked(path string, allow func(ActiveStackState) bool) error {
+	if path == "" {
+		return nil
+	}
+	if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+		return nil
+	}
+	state, err := readState(path)
+	if err != nil {
+		return err
+	}
+	if allow != nil && !allow(state) {
+		return nil
+	}
+	return removeState(path)
+}
+
+// RemoveStateUnderLock acquires the active-stack flock, reads and validates the
+// current state, invokes allow(state) while holding the lock, and unlinks the
+// state file (never its .lock companion) only when allow returns true.
+// Malformed or unsupported-version state files fail closed and are not removed.
+func RemoveStateUnderLock(ctx context.Context, path string, allow func(ActiveStackState) bool) error {
+	return WithStateLock(ctx, path, func() error {
+		return RemoveStateLocked(path, allow)
+	})
+}

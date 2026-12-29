@@ -782,7 +782,7 @@ func TestStopOpenConnectEscalatesHungHelperScriptAndConvergesOnFirstStop(t *test
 	}
 
 	start := time.Now()
-	_, status, err := Stop(cache, 1200*time.Millisecond)
+	_, status, err := Stop(cache, 2500*time.Millisecond)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("first Stop() failed on hung helper script: %v", err)
@@ -860,6 +860,127 @@ func TestTerminateSessionHelpersVerifiesIdentityAndPreservesEPERM(t *testing.T) 
 		}
 		if _, loadErr := LoadCurrent(cache); loadErr != nil {
 			t.Fatalf("current record was cleared despite surviving EPERM helper: %v", loadErr)
+		}
+	})
+
+	t.Run("sigkill_confirm_window_survives_slow_discovery", func(t *testing.T) {
+		var sigs []syscall.Signal
+		checksAfterKill := 0
+		sessionHelperProcsOpenConnect = func(ctx context.Context, _ string) ([]sessionHelperProc, error) {
+			if _, ok := ctx.Deadline(); !ok {
+				t.Fatal("expected bounded discovery deadline")
+			}
+			time.Sleep(80 * time.Millisecond)
+			return []sessionHelperProc{{pid: 99993, comm: "sh", start: started}}, nil
+		}
+		helperProcessIdentityOpenConnect = func(int) (string, time.Time, error) {
+			if len(sigs) > 0 && sigs[len(sigs)-1] == syscall.SIGKILL {
+				checksAfterKill++
+				if checksAfterKill >= 2 {
+					return "", time.Time{}, syscall.ESRCH
+				}
+			}
+			return "sh", started, nil
+		}
+		signalHelperProcessOpenConnect = func(_ int, sig syscall.Signal) error {
+			sigs = append(sigs, sig)
+			return nil
+		}
+		const budget = 240 * time.Millisecond
+		start := time.Now()
+		if err := terminateSessionHelpers(t.TempDir(), CurrentSession{ID: "slow-disc-1"}, budget); err != nil {
+			t.Fatalf("terminateSessionHelpers() error = %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > budget+40*time.Millisecond {
+			t.Fatalf("terminateSessionHelpers exceeded original budget %s (elapsed=%s)", budget, elapsed)
+		}
+		if len(sigs) != 2 || sigs[0] != syscall.SIGTERM || sigs[1] != syscall.SIGKILL {
+			t.Fatalf("signals = %v, want [SIGTERM SIGKILL]", sigs)
+		}
+	})
+
+	t.Run("vpnc_wrapper_contains_zero_unguarded_etc_resolver_paths", func(t *testing.T) {
+		script := scriptDiagnosticsWrapperScript(
+			filepath.Join(t.TempDir(), "session.log"),
+			"/usr/bin/true",
+			&supplementalResolverSpec{
+				Label:                "corp",
+				Domains:              []string{"corp.example"},
+				Nameservers:          []string{"10.0.0.53"},
+				BypassDomains:        []string{"bypass.example"},
+				ManageSearchResolver: true,
+			},
+			"",
+			nil,
+			nil,
+		)
+		for line := range strings.SplitSeq(script, "\n") {
+			if strings.Contains(line, "/etc/resolver") && !strings.Contains(line, "/private/etc/resolver") {
+				t.Fatalf("wrapper script contains uncanonical /etc/resolver line: %q", line)
+			}
+		}
+		if !strings.Contains(script, "ensure_private_resolver_dir") || !strings.Contains(script, "resolver_owned_or_absent") || !strings.Contains(script, "[ ! -L /private/etc/resolver ] && [ -d /private/etc/resolver ]") {
+			t.Fatal("wrapper script missing canonical /private/etc/resolver symlink and foreign-owner guards")
+		}
+		// Execute apply_dns_shim against an isolated temp dir to prove foreign unmarked
+		// regular resolvers are preserved while absent and marked entries are written.
+		tmpRoot := t.TempDir()
+		fakeResolverDir := filepath.Join(tmpRoot, "resolver")
+		if err := os.MkdirAll(fakeResolverDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		foreignFile := filepath.Join(fakeResolverDir, "foreign.example")
+		const foreignContent = "nameserver 192.0.2.53\n"
+		if err := os.WriteFile(foreignFile, []byte(foreignContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ownedFile := filepath.Join(fakeResolverDir, "owned.example")
+		if err := os.WriteFile(ownedFile, []byte("# Added by openconnect-tun DNS shim (old)\nnameserver 10.0.0.1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		logFile := filepath.Join(tmpRoot, "wrapper.log")
+		testScript := strings.ReplaceAll(script, "/private/etc/resolver", fakeResolverDir)
+		// Trim trailing main execution by extracting function definitions and calling apply_dns_shim directly.
+		fnIdx := strings.Index(testScript, "ensure_private_resolver_dir()")
+		endIdx := strings.Index(testScript, "apply_scutil_state()")
+		if fnIdx < 0 || endIdx <= fnIdx {
+			t.Fatal("failed to locate apply_dns_shim helpers in wrapper script")
+		}
+		harness := fmt.Sprintf(
+			"use_scutil_state=0\nshim_label=corp\nshim_domains='foreign.example\nowned.example\nnew.example'\nshim_nameservers='10.0.0.53'\nlog_file=%q\nbackup_search_resolver() { :; }\nrestore_search_resolver() { :; }\nsanitize_search_resolver() { :; }\n%s\napply_dns_shim\n",
+			logFile, testScript[fnIdx:endIdx],
+		)
+		if out, err := exec.Command("/bin/sh", "-c", harness).CombinedOutput(); err != nil {
+			t.Fatalf("apply_dns_shim harness failed: %v\n%s", err, out)
+		}
+		if got, err := os.ReadFile(foreignFile); err != nil || string(got) != foreignContent {
+			t.Fatalf("foreign unmarked resolver was overwritten: %q (err=%v)", got, err)
+		}
+		if got, err := os.ReadFile(ownedFile); err != nil || !strings.Contains(string(got), "nameserver 10.0.0.53") {
+			t.Fatalf("owned resolver was not updated: %q (err=%v)", got, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(fakeResolverDir, "new.example")); err != nil || !strings.Contains(string(got), "nameserver 10.0.0.53") {
+			t.Fatalf("absent resolver was not created: %q (err=%v)", got, err)
+		}
+		// R4-P1-1: Conflicting foreign resolver must emit vpnc_wrapper_dns_shim_conflict
+		// (NOT vpnc_wrapper_dns_shim: apply) so connect convergence does not report DNSShimSeen.
+		logRaw, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(logRaw), "vpnc_wrapper_dns_shim_conflict: corp") || strings.Contains(string(logRaw), "vpnc_wrapper_dns_shim: apply corp") {
+			t.Fatalf("expected conflict marker without apply marker on foreign resolver conflict, got:\n%s", logRaw)
+		}
+		convLog := filepath.Join(tmpRoot, "conv.log")
+		if err := os.WriteFile(convLog, append([]byte("vpnc_wrapper_reason: connect\n"), logRaw...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		convState, err := readConnectConvergenceState(convLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if convState.DNSShimSeen {
+			t.Fatal("readConnectConvergenceState must NOT report DNSShimSeen=true on foreign resolver conflict")
 		}
 	})
 }
@@ -1313,4 +1434,81 @@ func TestSudoOnlyPACConvergenceAndSiblingPACVerification(t *testing.T) {
 			t.Fatalf("record was cleared despite unverified PAC restoration: saved=%+v err=%v", saved, err)
 		}
 	})
+}
+
+func TestOrphanedResolverCleanupScriptEnforcesExactMarkerAndRejectsSymlinkDir(t *testing.T) {
+	t.Run("exact marker grammar preserves near-matches", func(t *testing.T) {
+		root := isolateOrphanCleanupForTest(t)
+		dir := filepath.Join(root, "resolver")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		resolverDirOpenConnect = dir
+		files := map[string]string{
+			"owned-plain":   "# Added by openconnect-tun DNS shim\nnameserver 10.0.0.1\n",
+			"owned-labeled": "# Added by openconnect-tun DNS shim (corp-outside)\nnameserver 10.0.0.1\n",
+			"owned-bypass":  "# Added by openconnect-tun public bypass\nnameserver 1.1.1.1\n",
+			"near-shim":     "# Added by openconnect-tun DNS shim-foreign\nnameserver 8.8.8.8\n",
+			"near-bypass":   "# Added by openconnect-tun public bypass extra\nnameserver 8.8.8.8\n",
+		}
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if out, err := exec.Command("/bin/sh", "-c", orphanedResolverCleanupScript()).CombinedOutput(); err != nil {
+			t.Fatalf("script failed: %v: %s", err, out)
+		}
+		for _, gone := range []string{"owned-plain", "owned-labeled", "owned-bypass"} {
+			if _, err := os.Lstat(filepath.Join(dir, gone)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected %s removed, got %v", gone, err)
+			}
+		}
+		for _, kept := range []string{"near-shim", "near-bypass"} {
+			if _, err := os.Stat(filepath.Join(dir, kept)); err != nil {
+				t.Fatalf("near-match file %s was erroneously deleted: %v", kept, err)
+			}
+		}
+	})
+
+	t.Run("symlinked resolver directory is skipped without traversing target", func(t *testing.T) {
+		root := isolateOrphanCleanupForTest(t)
+		targetDir := filepath.Join(root, "real-resolver")
+		if err := os.MkdirAll(targetDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		owned := filepath.Join(targetDir, "corp.example")
+		if err := os.WriteFile(owned, []byte("# Added by openconnect-tun DNS shim\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(root, "resolver-link")
+		if err := os.Symlink(targetDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		resolverDirOpenConnect = linkDir
+		if out, err := exec.Command("/bin/sh", "-c", orphanedResolverCleanupScript()).CombinedOutput(); err != nil {
+			t.Fatalf("script failed: %v: %s", err, out)
+		}
+		if _, err := os.Stat(owned); err != nil {
+			t.Fatalf("file inside symlinked resolver dir was deleted: %v", err)
+		}
+	})
+}
+
+func TestStopIfCurrentOpenConnectLeavesReplacementUntouched(t *testing.T) {
+	startedA := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	startedB := startedA.Add(time.Minute)
+	cache := t.TempDir()
+	sessA := CurrentSession{ID: "oc-A", PID: 1001, ProcessComm: "openconnect", ProcessStart: startedA}
+	sessB := CurrentSession{ID: "oc-B", PID: 2002, ProcessComm: "openconnect", ProcessStart: startedB}
+	if err := SaveCurrent(cache, sessB); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := StopIfCurrent(cache, sessA, time.Second); err == nil || !strings.Contains(err.Error(), "left alone") {
+		t.Fatalf("StopIfCurrent(sessA) err = %v, want left alone refusal", err)
+	}
+	got, err := LoadCurrent(cache)
+	if err != nil || got.ID != sessB.ID || got.PID != sessB.PID {
+		t.Fatalf("replacement record B was modified or cleared: got=%+v err=%v", got, err)
+	}
 }

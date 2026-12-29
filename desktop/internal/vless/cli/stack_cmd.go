@@ -33,6 +33,20 @@ type stackController interface {
 	Status(context.Context) (stack.StackStatus, error)
 }
 
+type stoppedFlushCapture interface {
+	stoppedFlushWebKit() (bool, bool)
+}
+
+type capturedStackCoordinator struct {
+	*stack.Coordinator
+	flushCaptured bool
+	flushKnown    bool
+}
+
+func (c *capturedStackCoordinator) stoppedFlushWebKit() (bool, bool) {
+	return c.flushCaptured, c.flushKnown
+}
+
 var newStackCoordinatorCLI = func(a *App, cfg config.ProjectConfig, path string, refresh bool) (stackController, error) {
 	return a.buildStackCoordinator(cfg, path, refresh)
 }
@@ -41,7 +55,111 @@ var (
 	vpncoreAvailableCLI            = func() bool { return vpncore.Available(vpncore.DefaultServiceConfig()) }
 	vpncoreRestoreIdleHostStateCLI = vpncore.RestoreIdleHostState
 	restoreIdleHostStateCLI        = defaultRestoreIdleHostStateCLI
+	restartWebKitNetworkingCLI     = session.RestartWebKitNetworking
+	stopFailClosedNoticeTimeout    = 2 * time.Second
 )
+
+func resolveFlushWebKitForStop(cfg config.ProjectConfig, selected string) bool {
+	if selected != "" {
+		srv, prof, _ := strings.Cut(strings.TrimSpace(selected), "/")
+		if eff, _, err := cfg.Effective(config.SelectionOptions{Server: srv, Profile: prof, AllowMissingProfile: true}); err == nil {
+			if cur, cerr := session.LoadCurrent(eff.CacheDir); cerr == nil && cur.StartOptionsRecorded {
+				return cur.FlushWebKitNetworking
+			}
+			return eff.FlushWebKitNetworking()
+		}
+	}
+	foundRecorded := false
+	for _, d := range cleanupCacheDirs(cfg) {
+		if cur, err := session.LoadCurrent(d); err == nil {
+			if cur.StartOptionsRecorded {
+				foundRecorded = true
+				if cur.FlushWebKitNetworking {
+					return true
+				}
+				continue
+			}
+			if cur.ResolvedServer != "" {
+				foundRecorded = true
+				if eff, _, eerr := cfg.Effective(config.SelectionOptions{Server: cur.ResolvedServer, Profile: cur.ResolvedAlias, AllowMissingProfile: true}); eerr == nil && eff.FlushWebKitNetworking() {
+					return true
+				}
+			}
+		}
+	}
+	if foundRecorded {
+		return false
+	}
+	return cfg.FlushWebKitNetworking()
+}
+
+func (a *App) finalizeIdleStop(ctx context.Context, configPath string, transitioned, flushWebKit bool) {
+	if !transitioned {
+		return
+	}
+	type idleFinalResult struct {
+		confirmedIdle bool
+		st            vpncore.FailClosedStatus
+		err           error
+	}
+	availFn := vpncoreAvailableCLI
+	queryFn := cleanupQueryHelperFunc
+	statusFn := failClosedStatusCLI
+	timeout := stopFailClosedNoticeTimeout
+	resCh := make(chan idleFinalResult, 1)
+	go func() {
+		var out idleFinalResult
+		helperUp := availFn()
+		if flushWebKit {
+			// Fail closed on config reload errors: only recycle WebKit when
+			// configuration loads cleanly AND bounded live-tunnel re-confirmation
+			// proves zero tunnels are active.
+			if cfg, err := loadConfig(configPath); err == nil {
+				helperActive := false
+				if helperUp {
+					svc := vpncore.DefaultServiceConfig()
+					svc.Timeout = timeout
+					procs, qerr := queryFn(svc, vpncore.ProcStatusRequest{})
+					if qerr != nil {
+						helperActive = true
+					} else {
+						for _, p := range procs {
+							if p.Kind == "sing-box" || p.Kind == "openconnect" {
+								helperActive = true
+								break
+							}
+						}
+					}
+				}
+				if !helperActive {
+					r, _ := checkOrStopRecordedTunnels(cleanupCacheDirs(cfg), false, 0)
+					out.confirmedIdle = r == 0
+				}
+			}
+		}
+		if !helperUp {
+			resCh <- out
+			return
+		}
+		svc := vpncore.DefaultServiceConfig()
+		svc.Timeout = timeout
+		out.st, out.err = statusFn(svc)
+		resCh <- out
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case res := <-resCh:
+		if flushWebKit && res.confirmedIdle {
+			restartWebKitNetworkingCLI("", 0)
+		}
+		if res.err == nil && res.st.AnchorLoaded {
+			fmt.Fprintln(a.stderr, "note: fail_closed PF anchor remains armed on physical interfaces; run `wave-tun cleanup --disable-failclosed` to disarm")
+		}
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
 
 func defaultRestoreIdleHostStateCLI(context.Context) error {
 	if !vpncoreAvailableCLI() {
@@ -67,8 +185,29 @@ func providerKind(s config.ServerConfig) stack.ProviderKind {
 	}
 	return stack.ProviderVLESS
 }
-func (a *App) buildStackCoordinator(cfg config.ProjectConfig, path string, refresh bool) (*stack.Coordinator, error) {
-	oc := &stack.OpenConnectProvider{Config: cfg, ProgressWriter: a.stderr}
+
+type openConnectStopCaptureProvider struct {
+	*stack.OpenConnectProvider
+	cfg     config.ProjectConfig
+	wrapper *capturedStackCoordinator
+}
+
+func (p *openConnectStopCaptureProvider) Stop(ctx context.Context, spec stack.MemberSpec, force bool, timeout time.Duration) (stack.MemberState, error) {
+	m, err := p.OpenConnectProvider.Stop(ctx, spec, force, timeout)
+	if err == nil && m.Status != "" && m.Status != "none" && m.Status != "inactive" {
+		p.wrapper.flushKnown = true
+		p.wrapper.flushCaptured = p.wrapper.flushCaptured || p.cfg.FlushWebKitNetworking()
+	}
+	return m, err
+}
+
+func (a *App) buildStackCoordinator(cfg config.ProjectConfig, path string, refresh bool) (*capturedStackCoordinator, error) {
+	wrapper := &capturedStackCoordinator{}
+	oc := &openConnectStopCaptureProvider{
+		OpenConnectProvider: &stack.OpenConnectProvider{Config: cfg, ProgressWriter: a.stderr},
+		cfg:                 cfg,
+		wrapper:             wrapper,
+	}
 	resolver := func(ctx context.Context, selector string) (stack.MemberSpec, error) {
 		spec, err := stack.ParseSelector(selector)
 		if err != nil {
@@ -106,15 +245,28 @@ func (a *App) buildStackCoordinator(cfg config.ProjectConfig, path string, refre
 				if err := ctx.Err(); err != nil {
 					return stack.MemberState{}, err
 				}
+				// Re-check all configured caches under the Coordinator's active-stack
+				// lock so a stale pending DNS handoff is never overwritten and never
+				// clobbers another live egress session's DNS, and guarantee the target
+				// cache slot is vacant before launching so failed-start recovery can
+				// never collide with stale occupancy.
+				if err := recoverStalePendingDNSHandoffs(cleanupCacheDirs(cfg), cleanupGraceTimeout); err != nil {
+					return stack.MemberState{}, fmt.Errorf("pending DNS handoff recovery in %s: %w", payload.cfg.CacheDir, err)
+				}
+				if err := ensureCacheSlotVacantBeforeStart(payload.cfg.CacheDir); err != nil {
+					return stack.MemberState{}, err
+				}
 				if err := restoreFiles(payload.rendered); err != nil {
 					return stack.MemberState{}, errors.Join(err, restoreFiles(payload.previous))
+				}
+				if warning := proxyDNSTransportWarning(payload.cfg, payload.prepared.engine); warning != "" {
+					fmt.Fprintf(a.stderr, "warning: %s\n", warning)
 				}
 				started, err := a.startPreparedContext(ctx, payload.cfg, payload.prepared)
 				m := stackTUNState(prepared.Spec, &started, "active", err == nil)
 				if err != nil {
-					outcomeUnknown := started.ID == "" && started.PID == 0 && len(started.Sidecars) == 0 && !errors.Is(err, session.ErrNothingStarted)
-					if outcomeUnknown {
-						return m, errors.Join(err, stack.ErrStartOutcomeUnknown)
+					if rerr := stopFailedReplacement(payload.cfg.CacheDir, payload.cfg.LaunchOrDefault(), started, err, cleanupGraceTimeout); rerr != nil {
+						return m, errors.Join(err, rerr, stack.ErrStartOutcomeUnknown)
 					}
 					if restoreErr := restoreFiles(payload.previous); restoreErr != nil {
 						err = errors.Join(err, restoreErr)
@@ -141,7 +293,26 @@ func (a *App) buildStackCoordinator(cfg config.ProjectConfig, path string, refre
 				if spec.Profile != "" && live.Spec.Profile != "" && live.Spec.Profile != spec.Profile {
 					return stack.MemberState{Spec: spec, Status: "inactive"}, nil
 				}
+				// Capture the stopped session's exact WebKit-flush opt-in under the
+				// Coordinator's active-stack lock before stop removes the record.
+				optIn := effective.FlushWebKitNetworking()
+				if cur, cerr := session.LoadCurrent(effective.CacheDir); cerr == nil {
+					if cur.StartOptionsRecorded {
+						optIn = cur.FlushWebKitNetworking
+					} else if cur.ResolvedServer != "" {
+						if curEff, _, eerr := cfg.Effective(config.SelectionOptions{Server: cur.ResolvedServer, Profile: cur.ResolvedAlias, AllowMissingProfile: true}); eerr == nil {
+							optIn = curEff.FlushWebKitNetworking()
+						}
+					}
+				}
 				current, state, err := stopCurrentSessionFunc(effective.CacheDir, effective.LaunchOrDefault(), force, timeout)
+				if err == nil && current != nil {
+					wrapper.flushKnown = true
+					if current.StartOptionsRecorded {
+						optIn = current.FlushWebKitNetworking
+					}
+					wrapper.flushCaptured = wrapper.flushCaptured || optIn
+				}
 				m := stackTUNState(spec, current, state, err != nil)
 				return m, err
 			},
@@ -188,12 +359,13 @@ func (a *App) buildStackCoordinator(cfg config.ProjectConfig, path string, refre
 		}
 		configured = append(configured, stack.MemberSpec{Selector: selector, Server: name, Profile: profile, Kind: kind, Role: role})
 	}
-	return stack.NewCoordinator(stack.CoordinatorOptions{
+	wrapper.Coordinator = stack.NewCoordinator(stack.CoordinatorOptions{
 		Providers:  providers,
 		Resolve:    resolver,
 		Configured: configured,
 		StatePath:  filepath.Join(cfg.CacheDir, "active-stack.json"),
-	}), nil
+	})
+	return wrapper, nil
 }
 
 type stackTUNPrepared struct {
@@ -416,7 +588,9 @@ func (a *App) maybeStackStart(args []string) (bool, int) {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	a.preStartCleanup(ctx, cfg)
+	if err := a.preStartCleanup(ctx, cfg); err != nil {
+		return true, a.printStackResult("start", stack.StackReport{}, err)
+	}
 	report, err := coordinator.StartStack(ctx, positions, stack.StartStackOptions{Refresh: *refresh})
 	if err == nil && slices.ContainsFunc(report.Members, func(m stack.MemberState) bool { return m.Active && m.Spec.Role == "egress" }) {
 		a.maybeRefreshFailClosedOnStart(ctx, cfg)
@@ -460,7 +634,9 @@ func (a *App) runStackMember(command string, args []string) int {
 	defer cancel()
 	var report stack.StackReport
 	if command == "up" {
-		a.preStartCleanup(ctx, cfg)
+		if err := a.preStartCleanup(ctx, cfg); err != nil {
+			return a.printStackResult(command, stack.StackReport{}, err)
+		}
 		report, err = coordinator.Up(ctx, fs.Arg(0), stack.UpOptions{Refresh: *refresh, Replace: *replace, Timeout: *timeout})
 		if err == nil && slices.ContainsFunc(report.Members, func(m stack.MemberState) bool { return m.Active && m.Spec.Role == "egress" }) {
 			a.maybeRefreshFailClosedOnStart(ctx, cfg)
@@ -469,8 +645,21 @@ func (a *App) runStackMember(command string, args []string) int {
 	}
 	report, err = coordinator.Down(ctx, fs.Arg(0), stack.DownOptions{Force: *force, Timeout: *timeout})
 	if err == nil && report.State == stack.StateIdle {
+		flushWebKit := false
+		actualStopped := len(report.Transitions) > 0
+		if capCoord, ok := coordinator.(stoppedFlushCapture); ok {
+			captured, known := capCoord.stoppedFlushWebKit()
+			actualStopped = known
+			if known {
+				flushWebKit = captured
+			}
+		} else if actualStopped {
+			flushWebKit = resolveFlushWebKitForStop(cfg, fs.Arg(0))
+		}
 		if rerr := a.cleanupAfterIdle(ctx, *path); rerr != nil {
 			err = stack.NewStopRefusal(fs.Arg(0), fmt.Errorf("restore host network state: %w", rerr))
+		} else {
+			a.finalizeIdleStop(ctx, *path, len(report.Transitions) > 0, actualStopped && flushWebKit)
 		}
 	}
 	return a.printStackResult(command, report, err)
@@ -554,6 +743,7 @@ func (a *App) maybeStackStop(path, server string, args []string, force bool, tim
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	stopBegin := time.Now().UTC()
 	var report stack.StackReport
 	if selected != "" {
 		report, err = coordinator.Down(ctx, selected, stack.DownOptions{Force: force, Timeout: timeout})
@@ -563,16 +753,84 @@ func (a *App) maybeStackStop(path, server string, args []string, force bool, tim
 	if err != nil {
 		return true, a.printStackResult("stop", report, err)
 	}
-	if selected == "" {
-		// Retain the legacy cache scan for sessions lacking a stack record before
-		// final idle host-state restoration so untracked stale sessions are stopped first.
-		if _, err := stopConfiguredSessions(path, force, timeout); err != nil {
-			return true, a.printStackResult("stop", report, stack.NewStopRefusal("", err))
+	flushWebKit := false
+	flushKnown := false
+	hasCapture := false
+	if capCoord, ok := coordinator.(stoppedFlushCapture); ok {
+		hasCapture = true
+		flushWebKit, flushKnown = capCoord.stoppedFlushWebKit()
+	}
+	legacyStopped := 0
+	stillIdle := report.State == stack.StateIdle
+	if selected == "" || report.State == stack.StateIdle {
+		// Serialize trailing legacy session sweep and idle host cleanup on the
+		// same active-stack lock used by activation, revalidating both
+		// active-stack state and fresh legacy records under lock so a concurrent
+		// activation published after StopStack is never stopped or wiped.
+		dirs := cleanupCacheDirs(cfg)
+		lockedPath := stackStateLockPath(cfg, dirs)
+		var postErr error
+		if lockErr := stack.WithStateLock(ctx, lockedPath, func() error {
+			hasActiveOrNew, stateErr := stack.StateHasActiveOrUpdatedMembersLocked(lockedPath, stopBegin)
+			if stateErr != nil {
+				postErr = stateErr
+				return nil
+			}
+			if hasActiveOrNew || hasSessionStartedSince(dirs, stopBegin) {
+				stillIdle = false
+				return nil
+			}
+			if selected == "" {
+				res, serr := stopConfiguredSessions(path, force, timeout)
+				if serr != nil {
+					postErr = serr
+					return nil
+				}
+				legacyStopped = len(res)
+				for _, r := range res {
+					if r.stopped != nil {
+						flushKnown = true
+						if r.stopped.StartOptionsRecorded {
+							flushWebKit = flushWebKit || r.stopped.FlushWebKitNetworking
+						} else if r.stopped.ResolvedServer != "" {
+							if eff, _, eerr := cfg.Effective(config.SelectionOptions{Server: r.stopped.ResolvedServer, Profile: r.stopped.ResolvedAlias, AllowMissingProfile: true}); eerr == nil && eff.FlushWebKitNetworking() {
+								flushWebKit = true
+							}
+						} else if cfg.FlushWebKitNetworking() {
+							flushWebKit = true
+						}
+					}
+				}
+			}
+			if report.State == stack.StateIdle {
+				_, _, cleanErr := a.executeCleanupLocked(ctx, cfg, dirs, false, lockedPath)
+				if cleanErr != nil {
+					postErr = fmt.Errorf("restore host network state: %w", cleanErr)
+					return nil
+				}
+			}
+			return nil
+		}); lockErr != nil {
+			return true, a.printStackResult("stop", report, stack.NewStopRefusal(selected, lockErr))
+		}
+		if postErr != nil {
+			return true, a.printStackResult("stop", report, stack.NewStopRefusal(selected, postErr))
 		}
 	}
-	if report.State == stack.StateIdle {
-		if err := a.cleanupAfterIdle(ctx, path); err != nil {
-			return true, a.printStackResult("stop", report, stack.NewStopRefusal(selected, fmt.Errorf("restore host network state: %w", err)))
+	if !hasCapture && !flushKnown && (len(report.Transitions) > 0 || legacyStopped > 0) {
+		flushWebKit = resolveFlushWebKitForStop(cfg, selected)
+		flushKnown = true
+	}
+	if stillIdle {
+		a.finalizeIdleStop(ctx, path, len(report.Transitions) > 0 || legacyStopped > 0, flushKnown && flushWebKit)
+	} else if report.State == stack.StateIdle {
+		// Refresh the displayed report when concurrent activation prevented
+		// idle convergence so CLI output never claims "all tunnels stopped".
+		if live, serr := coordinator.Status(ctx); serr == nil && len(live.Members) > 0 {
+			report.State = live.State
+			report.Members = live.Members
+		} else {
+			report.State = stack.StateActive
 		}
 	}
 	return true, a.printStackResult("stop", report, nil)

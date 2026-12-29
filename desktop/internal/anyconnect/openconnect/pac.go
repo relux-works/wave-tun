@@ -258,6 +258,43 @@ pac_listing() {
   printf '%s\n' "$pac_listed" | sed -e 1d -e '/^$/d'
 }
 
+# pac_physical_services prints enabled physical hardware services only
+# (en*, bridge*, bond*, vlan*), skipping disabled (*) and virtual VPN services
+# whose Device is empty or non-physical. Fails closed on non-zero networksetup
+# exit, empty output, or malformed/unpaired service-order lines.
+pac_physical_services() {
+  pac_order=$(/usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 3 "$pac_networksetup" -listnetworkserviceorder < /dev/null 2>/dev/null) || return 1
+  printf '%s\n' "$pac_order" | /usr/bin/awk '
+    /^[[:space:]]*$/ { next }
+    /^An asterisk \(\*\) denotes/ { next }
+    /^\(([0-9]+|\*)\) / {
+      if (expect_hw) { exit 2 }
+      enabled = ($0 ~ /^\([0-9]+\) /)
+      svc = substr($0, index($0, ") ") + 2)
+      if (svc == "") { exit 2 }
+      expect_hw = 1
+      total++
+      next
+    }
+    /^\(Hardware Port: .*, Device: [^)]*\)$/ {
+      if (!expect_hw) { exit 2 }
+      dev = $0
+      sub(/^.*, Device: /, "", dev)
+      sub(/\)$/, "", dev)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", dev)
+      if (enabled && dev ~ /^(en|bridge|bond|vlan)[0-9]+$/) {
+        print svc
+      }
+      expect_hw = 0
+      next
+    }
+    { exit 2 }
+    END {
+      if (expect_hw || total == 0) { exit 2 }
+    }
+  '
+}
+
 # pac_services prints the enabled services. It fails when networksetup fails,
 # so a failed listing is never read as "no services".
 pac_services() {
@@ -298,11 +335,18 @@ pac_in_backup() {
 pac_backup() {
   mkdir -p "$(dirname "$pac_backup_file")" || return 1
   chmod 700 "$(dirname "$pac_backup_file")" 2>/dev/null
-  pac_services > "$pac_services_file" || return 1
-  if [ ! -s "$pac_services_file" ]; then
+  pac_svc_tmp="$pac_services_file.new.$$"
+  rm -f "$pac_svc_tmp"
+  if ! pac_physical_services > "$pac_svc_tmp"; then
+    rm -f "$pac_svc_tmp"
+    return 1
+  fi
+  if [ ! -s "$pac_svc_tmp" ]; then
+    rm -f "$pac_svc_tmp"
     pac_log "backup_no_services"
     return 1
   fi
+  mv -f "$pac_svc_tmp" "$pac_services_file" || { rm -f "$pac_svc_tmp"; return 1; }
   pac_tmp="$pac_backup_file.tmp.$$"
   rm -f "$pac_tmp"
   if [ -s "$pac_backup_file" ]; then
@@ -440,14 +484,27 @@ restore_pac_proxy() {
       continue
     fi
     pac_ok=1
+    pac_url_ok=0
     if [ -n "$pac_prev_url" ] && [ "$pac_prev_url" != "(null)" ]; then
-      /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 3 "$pac_networksetup" -setautoproxyurl "$pac_svc" "$pac_prev_url" < /dev/null >> "$log_file" 2>&1 || pac_ok=0
+      if /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 3 "$pac_networksetup" -setautoproxyurl "$pac_svc" "$pac_prev_url" < /dev/null >> "$log_file" 2>&1; then
+        pac_url_ok=1
+      else
+        pac_ok=0
+      fi
     fi
     case "$pac_prev_enabled" in
       Yes) pac_state=on ;;
       *) pac_state=off ;;
     esac
-    /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 3 "$pac_networksetup" -setautoproxystate "$pac_svc" "$pac_state" < /dev/null >> "$log_file" 2>&1 || pac_ok=0
+    if [ "$pac_state" = "on" ]; then
+      if [ "$pac_url_ok" = 1 ]; then
+        /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 3 "$pac_networksetup" -setautoproxystate "$pac_svc" on < /dev/null >> "$log_file" 2>&1 || pac_ok=0
+      else
+        pac_ok=0
+      fi
+    else
+      /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV' 3 "$pac_networksetup" -setautoproxystate "$pac_svc" off < /dev/null >> "$log_file" 2>&1 || pac_ok=0
+    fi
     if [ "$pac_ok" = 1 ]; then
       pac_log "restore $pac_svc $pac_state"
     else

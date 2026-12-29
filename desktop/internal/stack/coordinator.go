@@ -219,6 +219,13 @@ func (c *Coordinator) saved() (ActiveStackState, error) {
 	return readState(c.statePath)
 }
 func (c *Coordinator) save(members []MemberState) error {
+	if len(members) == 0 {
+		if err := removeState(c.statePath); err != nil {
+			return err
+		}
+		c.memory = ActiveStackState{Version: 1}
+		return nil
+	}
 	state := ActiveStackState{Version: 1, Members: append([]MemberState(nil), members...), UpdatedAt: time.Now().UTC()}
 	if err := writeState(c.statePath, state); err != nil {
 		return err
@@ -846,11 +853,21 @@ func (c *Coordinator) Down(ctx context.Context, selector string, opts DownOption
 				}
 			}
 			merged := mergeActiveWithTrackedInactive(active, kept, parsed.Server)
+			if len(removedMembers) == 0 && len(active) == 0 && len(saved.Members) == 0 && c.statePath != "" {
+				// Normalize legacy empty active-stack.json (Members: null) on no-op Down().
+				if saveErr := c.save(nil); saveErr != nil {
+					return failedReport(refusal(ProviderStopFailed, StateStopping, selector, saveErr))
+				}
+			}
 			state := stateFor(active)
 			if err := c.restoreHostStateIfIdle(ctx, state); err != nil {
 				return failedReport(refusal(ProviderStopFailed, StateStopping, selector, err))
 			}
-			return StackReport{Verdict: VerdictClose, State: state, Members: merged}, nil
+			var transitions []State
+			if len(removedMembers) > 0 {
+				transitions = []State{StateStopping, state}
+			}
+			return StackReport{Verdict: VerdictClose, State: state, Members: merged, Transitions: transitions}, nil
 		}
 		stopped, err := c.providers[target.Spec.Kind].Stop(ctx, target.Spec, opts.Force, defaultTimeout(opts.Timeout))
 		if err != nil || stopped.Active {
@@ -932,7 +949,11 @@ func (c *Coordinator) StopStack(ctx context.Context, opts DownOptions) (StackRep
 		if err := c.restoreHostStateIfIdle(ctx, StateIdle); err != nil {
 			return failedReport(refusal(ProviderStopFailed, StateStopping, "", err))
 		}
-		return StackReport{Verdict: VerdictClose, State: StateIdle, Members: remaining, Transitions: []State{StateStopping, StateIdle}}, nil
+		var transitions []State
+		if len(targets) > 0 {
+			transitions = []State{StateStopping, StateIdle}
+		}
+		return StackReport{Verdict: VerdictClose, State: StateIdle, Members: remaining, Transitions: transitions}, nil
 	})
 }
 func (c *Coordinator) Status(ctx context.Context) (StackStatus, error) {
